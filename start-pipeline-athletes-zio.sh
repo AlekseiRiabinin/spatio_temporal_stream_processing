@@ -7,8 +7,8 @@ NETWORK="city-rover-net"
 CONNECT_URL="http://localhost:8083"
 
 # Existing connector: rover-simulator JSON -> Protobuf
-CONNECTOR_NAME="json-to-protobuf-telemetry"
-CONNECTOR_CONFIG="json-to-protobuf-telemetry.json"
+CITYROVER_CONNECTOR_NAME="json-to-protobuf-telemetry"
+CITYROVER_CONNECTOR_CONFIG="json-to-protobuf-telemetry.json"
 
 # New connector: Wrist PPG (Postgres) -> JSON
 PHYSIO_CONNECTOR_NAME="athlete-physio-source"
@@ -139,6 +139,11 @@ echo "PostGIS started."
 
 # ============================================================
 # 1. Start infrastructure + Kafka Connect + observability
+#    start-system-city-rover-zio.sh already:
+#      - builds/copies the CityRover connector JAR
+#      - starts kafka-connect
+#      - waits for the REST API
+#      - verifies cityrover.connect.JsonToProtobufConnector
 # ============================================================
 
 echo ""
@@ -146,17 +151,33 @@ echo "1. Starting infrastructure (start-system-city-rover-zio.sh)..."
 ./start-system-city-rover-zio.sh
 
 # ============================================================
-# 2. Deploy the Kafka Connect connectors
-#    - json-to-protobuf-telemetry : rover-simulator JSON -> Protobuf
-#    - athlete-physio-source      : Postgres athlete_telemetry -> JSON
+# 2. Verify JDBC plugin discovery (the only plugin check the
+#    infrastructure script does not perform) and deploy connectors
 # ============================================================
 
 echo ""
-echo "2. Deploying Kafka Connect connectors..."
+echo "2. Verifying JDBC Source Connector plugin discovery..."
 
 wait_for_http "$CONNECT_URL/connectors" "Kafka Connect REST API" 60 2
 
-deploy_connector "$CONNECTOR_NAME" "$CONNECTOR_CONFIG"
+PLUGINS=$(curl -s "$CONNECT_URL/connector-plugins" | jq -r '.[].class')
+
+if echo "$PLUGINS" | grep -q "io.confluent.connect.jdbc.JdbcSourceConnector"; then
+    echo "  io.confluent.connect.jdbc.JdbcSourceConnector: found"
+else
+    echo "ERROR: JDBC Source Connector not found in Kafka Connect."
+    echo "  Check that kafka-connect-jdbc-10.9.6.jar is inside"
+    echo "  connect-plugins/kafka-connect-jdbc/ and that kafka-connect was restarted."
+    echo ""
+    echo "  Available plugins:"
+    echo "$PLUGINS" | sed 's/^/    /'
+    exit 1
+fi
+
+echo ""
+echo "2b. Deploying Kafka Connect connectors..."
+
+deploy_connector "$CITYROVER_CONNECTOR_NAME" "$CITYROVER_CONNECTOR_CONFIG"
 deploy_connector "$PHYSIO_CONNECTOR_NAME" "$PHYSIO_CONNECTOR_CONFIG"
 
 # ============================================================
@@ -236,13 +257,11 @@ else
     echo "WARNING: No physiological messages detected yet."
     echo "  If athlete_telemetry is already populated, the JDBC Source Connector"
     echo "  in incrementing mode only picks up rows inserted AFTER the connector"
-    echo "  started. To replay existing rows:"
-    echo "    1. Restart the connector (DELETE + POST), or"
-    echo "    2. Insert a new batch of rows to trigger the cursor, e.g.:"
-    echo "       psql -h localhost -p 5436 -U cre_user -d cre_db \\"
-    echo "         -c \"INSERT INTO public.athlete_telemetry (...) SELECT ...;\""
-    echo "  Check connector status:"
-    echo "    curl -s $CONNECT_URL/connectors/$PHYSIO_CONNECTOR_NAME/status | jq"
+    echo "  started. To confirm the connector sees the table, check its status:"
+    echo "    curl -s $CONNECT_URL/connectors/$PHYSIO_CONNECTOR_NAME/status | jq '.tasks[0].trace'"
+    echo "  If the trace is null, the connector is healthy but idle; insert a new"
+    echo "  batch of rows to trigger the cursor, or restart the connector to"
+    echo "  replay existing rows."
 fi
 
 # ============================================================
@@ -266,8 +285,8 @@ echo "  - feature-transform-zio          : http://localhost:9084/metrics"
 echo "  - feature-writer-zio             : http://localhost:9085/metrics"
 echo ""
 echo "Kafka Connect connectors:"
-echo "  Spatial   : $CONNECTOR_NAME (RUNNING)"
-echo "    status  : $CONNECT_URL/connectors/$CONNECTOR_NAME/status"
+echo "  Spatial   : $CITYROVER_CONNECTOR_NAME (RUNNING)"
+echo "    status  : $CONNECT_URL/connectors/$CITYROVER_CONNECTOR_NAME/status"
 echo "  Physio    : $PHYSIO_CONNECTOR_NAME (RUNNING)"
 echo "    status  : $CONNECT_URL/connectors/$PHYSIO_CONNECTOR_NAME/status"
 echo ""

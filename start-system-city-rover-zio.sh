@@ -216,7 +216,7 @@ PROJECT_ROOT="$SCRIPT_DIR"
 CITYROVER_PLUGIN_DIR="$PROJECT_ROOT/custom-plugins/cityrover-json-protobuf"
 CITYROVER_JAR="$CITYROVER_PLUGIN_DIR/target/scala-3.3.8/cityrover-json-protobuf-connect-assembly-0.1.0.jar"
 
-CONNECT_PLUGINS_DIR="$PROJECT_ROOT/connect-plugins"
+CONNECT_PLUGINS_DIR="$PROJECT_ROOT/connect-plugins/cityrover-json-protobuf"
 DESTINATION_JAR="$CONNECT_PLUGINS_DIR/cityrover-json-protobuf-connect-assembly-0.1.0.jar"
 
 echo "Checking CityRover JSON → Protobuf Kafka Connect plugin..."

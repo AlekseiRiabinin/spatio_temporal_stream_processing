@@ -95,7 +95,6 @@ services:
       - "8083:8083"
     volumes:
       - ../connect-plugins:/usr/share/java/cityrover
-      - ../connect-plugins/kafka-connect-jdbc:/usr/share/java/kafka-connect-jdbc
     networks:
       - city-rover-net
     restart: unless-stopped
@@ -546,7 +545,7 @@ networks:
 
 
 ####################################
-# ./start-pipeline-city-rover-zio.sh
+# ./start-pipeline-athletes-zio.sh
 ####################################
 # ./start-system-city-rover.sh
 # ./stop-system-city-rover.sh

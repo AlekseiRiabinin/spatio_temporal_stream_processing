@@ -5,7 +5,9 @@ import scalapb.compiler.Version.scalapbVersion
 // CityRover JSON → Protobuf Kafka Connect Plugin
 // ============================================================
 
-ThisBuild / scalaVersion := "3.9.0"
+// Scala 3.3 LTS supports JDK 8/11 targets (unlike 3.8+, which require JDK 17+).
+// See: https://docs.scala-lang.org/overviews/jdk-compatibility/overview.html
+ThisBuild / scalaVersion := "3.3.8"
 ThisBuild / version      := "0.1.0"
 ThisBuild / organization := "cityrover.kafka.connect"
 
@@ -20,8 +22,8 @@ lazy val protobufVersion  = "3.25.3"
 lazy val scalatestVersion = "3.2.19"
 
 // Java version of the Kafka Connect worker that will run the plugin.
-// Change to 21 or 25 if your worker uses that JVM.
-lazy val targetJava = "17"
+// The confluentinc/cp-kafka-connect:7.6.0 container runs on Java 11.
+lazy val targetJava = "11"
 
 // ============================================================
 // Project
