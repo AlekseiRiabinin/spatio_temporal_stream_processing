@@ -1,0 +1,17 @@
+{
+  "name": "athlete-physio-source",
+  "config": {
+    "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+    "tasks.max": "1",
+    "connection.url": "jdbc:postgresql://postgis-real-deal:5432/cre_db",
+    "connection.user": "cre_user",
+    "connection.password": "cre_password",
+    "mode": "incrementing",
+    "incrementing.column.name": "id",
+    "table.whitelist": "public.athlete_telemetry",
+    "topic.prefix": "athlete-physio-raw-",
+    "poll.interval.ms": "1000",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false"
+  }
+}

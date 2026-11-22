@@ -13,13 +13,14 @@ import org.apache.kafka.connect.errors.ConnectException
 import org.apache.kafka.connect.sink.{SinkRecord, SinkTask}
 
 import java.util
+import scala.compiletime.uninitialized
 import scala.jdk.CollectionConverters.*
 
 
 final class JsonToProtobufTask extends SinkTask {
 
-  private var producer: KafkaProducer[String, Array[Byte]] = _
-  private var outputTopic: String = _
+  private var producer: KafkaProducer[String, Array[Byte]] = uninitialized
+  private var outputTopic: String = uninitialized
 
   override def start(props: util.Map[String, String]): Unit = {
 

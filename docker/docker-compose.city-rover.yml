@@ -95,6 +95,7 @@ services:
       - "8083:8083"
     volumes:
       - ../connect-plugins:/usr/share/java/cityrover
+      - ../connect-plugins/kafka-connect-jdbc:/usr/share/java/kafka-connect-jdbc
     networks:
       - city-rover-net
     restart: unless-stopped
@@ -592,6 +593,11 @@ networks:
 #   http://localhost:8083/connectors \
 #   -H 'Content-Type: application/json' \
 #   --data @json-to-protobuf-telemetry.json | jq
+#
+# curl -s -X POST \
+#   http://localhost:8083/connectors \
+#   -H 'Content-Type: application/json' \
+#   --data @athlete-physio-source.json | jq
 #
 # 3. Check status:
 # curl -s http://localhost:8083/connectors/json-to-protobuf-telemetry/status | jq

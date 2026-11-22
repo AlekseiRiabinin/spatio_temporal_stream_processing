@@ -5,17 +5,18 @@ import org.apache.kafka.connect.connector.Task
 import org.apache.kafka.connect.sink.SinkConnector
 
 import java.util
+import scala.compiletime.uninitialized
 
 
 class JsonToProtobufConnector extends SinkConnector {
 
-  private var props: util.Map[String, String] = _
+  private var props: util.Map[String, String] = uninitialized
 
   override def start(props: util.Map[String, String]): Unit = {
     this.props = props
   }
 
-  override def taskClass(): Class[_ <: Task] = {
+  override def taskClass(): Class[? <: Task] = {
     classOf[JsonToProtobufTask]
   }
 
