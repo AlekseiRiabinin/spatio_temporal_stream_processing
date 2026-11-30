@@ -14,18 +14,38 @@ option (scalapb.options) = {
 // JSON → JsonToProtobufConnector → rover-telemetry-protobuf.
 // Consumed by feature-transform-zio's spatial stream.
 //
+// WIRE-FORMAT COMPATIBILITY
+// -------------------------
+// This message retains the legacy field names (`roverId`,
+// `edgeId`, `routeId`) so the existing `rover-simulator` and
+// `JsonToProtobufConnector` need no changes. The transform
+// job's `Consumer.scala` renames `roverId` → `athleteId` at
+// its domain boundary; nothing downstream of that boundary
+// sees `roverId`.
+//
+// `edgeId` and `routeId` are carried by the connector but
+// ignored by the transform job (the domain `TelemetryEvent`
+// drops them). They stay in the wire format because removing
+// them would require changing the connector, which is out of
+// scope.
+//
 // `ts` is the simulator's real wall-clock epoch-ms. The first
 // spatial event establishes `T0`, the anchor for the physio
 // stream's time alignment (see PhysioTelemetry below).
 // ============================================================
 message Telemetry {
-  string athleteId = 1;
-  int64  ts        = 2;   // epoch-ms (real wall clock)
+  string roverId = 1;   // legacy name; renamed to athleteId at the transform boundary
+  int64  ts      = 2;   // epoch-ms (real wall clock)
 
   optional double lat     = 3;
   optional double lon     = 4;
   optional double speed   = 5;   // m/s
   optional double heading = 6;   // degrees
+
+  // Legacy routing fields, kept for connector compatibility.
+  // Ignored by feature-transform-zio's domain model.
+  optional string edgeId  = 7;
+  optional string routeId = 8;
 }
 
 // ============================================================
