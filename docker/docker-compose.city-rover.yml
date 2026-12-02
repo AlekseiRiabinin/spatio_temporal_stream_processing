@@ -544,6 +544,8 @@ networks:
     name: city-rover-net
 
 
+# http://localhost:9095 -> Promethues UI
+
 ####################################
 # ./start-pipeline-athletes-zio.sh
 ####################################

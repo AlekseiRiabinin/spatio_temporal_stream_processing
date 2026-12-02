@@ -665,6 +665,10 @@ networks:
 #   "SELECT COUNT(*) FROM test.af_dbo_v1_7;" 2>/dev/null | grep -E "^ *[0-9]+"'
 
 
+# docker exec cassandra cqlsh cassandra 9042 -e \
+#   "SELECT MIN(last_event_ts) AS min_evt, MAX(last_event_ts) AS max_evt FROM test.af_dbo_v1_7;"
+
+
 # 1. Export to CSV (features) inside the Cassandra container
 # docker exec cassandra cqlsh cassandra 9042 -e \
 #   "COPY test.af_dbo_v1_7 TO '/tmp/af_dbo_v1_7.csv' WITH HEADER = TRUE;"
