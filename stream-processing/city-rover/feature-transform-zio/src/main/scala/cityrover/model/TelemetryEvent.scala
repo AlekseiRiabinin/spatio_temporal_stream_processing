@@ -1,31 +1,31 @@
 package cityrover.model
 
+
 /** Domain representation of one raw spatial telemetry event.
   *
-  * Produced by parsing a `cityrover.telemetry.Telemetry` protobuf message
-  * from the spatial stream topic (e.g. `rover-telemetry-protobuf`, fed by
-  * the rover-simulator via Kafka Connect).
+  * The event is produced from a cityrover.telemetry.Telemetry
+  * protobuf message consumed from the spatial Kafka topic.
   *
-  * `ts` is epoch-ms (real wall clock from the simulator). The first
-  * spatial event's `ts` establishes `T0`, the anchor for the physio
-  * stream's time alignment (see `alignment.TimeBase` and
-  * `alignment.SpatialAligner`).
+  * Timestamp:
+  *   ts is epoch milliseconds (real wall-clock time).
+  *   The first spatial event establishes T0 for physiological
+  *   stream alignment.
   *
-  * `lat`, `lon`, `speed`, `heading` are optional in the proto
-  * (`optional double`) and are defaulted to `0.0` on parse — matching
-  * the proto's `getOrElse(0.0)` convention.
+  * Identity:
+  *   The legacy protobuf field roverId is mapped to athleteId
+  *   at the Kafka consumer boundary.
   *
-  * This is a spatial-only domain type. The physiological stream has its
-  * own domain type (`PhysioEvent`), parsed from `PhysioTelemetry`. The
-  * two are joined in the window state machine by `athleteId` +
-  * `windowEndTs`.
+  * Optional protobuf fields (lat, lon, speed, heading) are
+  * defaulted to 0.0 during deserialization.
+  *
+  * This is a spatial-only domain model. Physiological events
+  * are represented independently by PhysioEvent.
   */
-val proto = Telemetry.parseFrom(record.record.value())
-val event = TelemetryEvent(
-  athleteId = proto.roverId,     // ← rename at the boundary
-  lat       = proto.lat.getOrElse(0.0),
-  lon       = proto.lon.getOrElse(0.0),
-  ts        = proto.ts,
-  speed     = proto.speed.getOrElse(0.0),
-  heading   = proto.heading.getOrElse(0.0)
+final case class TelemetryEvent(
+  athleteId: String,
+  ts: Long,
+  lat: Double,
+  lon: Double,
+  speed: Double,
+  heading: Double
 )

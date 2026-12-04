@@ -1,70 +1,59 @@
 package cityrover.model
 
 
-/** Fields common to every window firing.
+/** Fields common to every enriched athlete window firing.
   *
-  * The four window accumulators each emit one `EnrichedEvent*` per firing,
-  * and every firing wraps its window-specific payload in a `FeatureEnvelope`
-  * built by `FeatureEnvelopeBuilder`. This is what lets the wire format
-  * carry a single "partial record" per window instead of a wide flat row
-  * with zeros for the other three windows.
+  * A single EnrichedAthleteEvent is produced for each completed
+  * event-time window. It combines:
   *
-  * `windowEndTs` is the event-time window boundary in milliseconds
-  * since epoch (replay-stable; not firing time, not wall clock). The
-  * writer job multiplies by 1000 for Cassandra USING TIMESTAMP (µs).
+  *   - Spatial aggregates (AthleteWindowPayload)
+  *   - Physiological aggregates (PhysioWindowPayload)
   *
-  * `featureTimestamp` mirrors `windowEndTs` so downstream consumers can
-  * read the freshness of the row without knowing about windowEndTs.
-  * `processingTimeMs` is the transform duration (wall clock), not a
-  * timestamp — it's kept for observability and is allowed to differ
-  * between replays.
+  * Both modalities share this envelope, which provides athlete
+  * identity, window boundaries, the latest spatial snapshot,
+  * and processing metadata.
+  *
+  * Timestamp semantics:
+  *
+  *   windowEndTs:
+  *     Event-time window boundary in epoch milliseconds.
+  *     It is deterministic and replay-stable.
+  *
+  *   ts:
+  *     Timestamp of the latest spatial event in the window
+  *     (epoch milliseconds).
+  *
+  *   featureTimestamp:
+  *     Mirrors windowEndTs and represents feature freshness.
+  *
+  *   processingTimeMs:
+  *     Processing duration in milliseconds.
+  *     This is observability metadata and may differ between
+  *     executions and replays.
+  *
+  * The envelope deliberately excludes physiological samples
+  * and aggregates. Those belong to PhysioWindowPayload.
   */
 final case class FeatureEnvelope(
-  // identity
-  roverId: String,
-  edgeId: String,
-  routeId: String,
 
-  // raw telemetry snapshot (latest event in the window)
+  // Identity
+  athleteId: String,
+
+  // Latest spatial telemetry snapshot
+  ts: Long,
   lat: Double,
   lon: Double,
-  ts: Long,
   speed: Double,
   heading: Double,
 
-  // envelope / discriminator
+  // Event-time window metadata
   windowEndTs: Long,
 
-  // geospatial
-  gridCellId: Long,
-  regionId: String,
-  snappedEdgeId: String,
-  snappedLat: Double,
-  snappedLon: Double,
-
-  // route / navigation
-  routeProgress: Double,
-  routeDeviation: Double,
-  expectedSpeed: Double,
-  speedRatio: Double,
-
-  // behavioral
-  drivingStyleScore: Double,
-  anomalyScore: Double,
-
-  // ML metadata
+  // Feature metadata
   featureVersion: String,
   featureTimestamp: Long,
   featureLatencyMs: Long,
 
-  // quality / anomaly
-  isOutlier: Boolean,
-  isGpsJump: Boolean,
-  isSpeedAnomaly: Boolean,
-  isHeadingAnomaly: Boolean,
-
-  // debug / observability
-  rawEventHash: String,
-  processingNode: String,
+  // Processing observability
   processingTimeMs: Long
 )
