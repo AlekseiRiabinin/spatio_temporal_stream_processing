@@ -31,39 +31,83 @@ final case class KafkaProducerConfig(
   maxInFlightRequestsPerConnection: Int
 )
 
+/** Kafka topics for the two-stream pipeline.
+  *
+  *   - `spatialTopic`: raw spatial telemetry (protobuf `Telemetry`,
+  *     from rover-simulator via Kafka Connect). The wire still uses
+  *     `roverId`; the transform job renames it to `athleteId` at the
+  *     `Consumer.scala` boundary.
+  *   - `physioTopic`: raw physiological telemetry (protobuf
+  *     `PhysioTelemetry`, from Wrist PPG via the JDBC connector and
+  *     a JSON→protobuf converter).
+  *   - `enrichedTopic`: the joined, single-window `EnrichedTelemetryEvent`
+  *     produced by the transform job (protobuf, key = `athleteId`).
+  *
+  * The legacy `rawTopic` field is gone — it was the spatial topic's
+  * previous name. The rename to `spatialTopic` makes the two-stream
+  * design explicit.
+  */
 final case class KafkaConfig(
   bootstrapServers: String,
-  rawTopic: String,
+  spatialTopic: String,
+  physioTopic: String,
   enrichedTopic: String,
   groupId: String,
   consumer: KafkaConsumerConfig,
   producer: KafkaProducerConfig
 )
 
+/** Single tumbling window configuration.
+  *
+  * The previous four-window design (5s / 30s / 1m / 5m) is collapsed
+  * to a single window. The window size is configurable; all aggregate
+  * features are computed over the same window.
+  *
+  * `allowedLatenessMs` and `idlenessMs` mirror the Flink job's
+  * `forBoundedOutOfOrderness` and `withIdleness` settings. The
+  * `maxPendingWindowsPerRover` field is removed — with a single
+  * window, the per-athlete pending-window count is naturally bounded
+  * by the join buffer's `idlenessMs` eviction.
+  */
 final case class WindowConfig(
-  size5sSeconds: Int,
-  size30sSeconds: Int,
-  size1mSeconds: Int,
-  size5mSeconds: Int,
+  sizeMs: Long,
   allowedLatenessMs: Long,
-  idlenessMs: Long,
-  maxPendingWindowsPerRover: Int
+  idlenessMs: Long
 ) {
-  def size5s: Duration  = size5sSeconds.seconds
-  def size30s: Duration = size30sSeconds.seconds
-  def size1m: Duration  = size1mSeconds.seconds
-  def size5m: Duration  = size5mSeconds.seconds
-
-  /** Window sizes in milliseconds, authoritative for the window state
-    * machine (`WindowTypeTag.windowEndFor`). */
-  def sizeMs5s: Long  = size5sSeconds * 1000L
-  def sizeMs30s: Long = size30sSeconds * 1000L
-  def sizeMs1m: Long  = size1mSeconds * 1000L
-  def sizeMs5m: Long  = size5mSeconds * 1000L
-
+  def size: Duration            = sizeMs.millis
   def allowedLateness: Duration = allowedLatenessMs.millis
   def idleness: Duration        = idlenessMs.millis
 }
+
+/** Per-athlete session offsets from `T0` (the first spatial event's ts).
+  *
+  * The Wrist PPG dataset's physiological stream carries session-relative
+  * timestamps (`time_sec * 1000`). To join it with the spatial stream's
+  * epoch-ms timestamps, both must share a timeline. The transform job's
+  * `PhysioAligner` maps each physio event to epoch-ms as:
+  *
+  *   ts_epoch_ms = T0 + sessionOffset(athleteId) + native_ts
+  *
+  * where `sessionOffset(athleteId)` is this config's value, in
+  * milliseconds. Typical setup for the Wrist PPG dataset (sessions
+  * spaced 10 minutes apart):
+  *
+  * {{{
+  * cityrover.alignment {
+  *   session-offsets {
+  *     "walking-session-1" = 0
+  *     "running-session-1" = 600000      # 10 minutes
+  *     "cycling-session-1" = 1200000     # 20 minutes
+  *   }
+  * }
+  * }}}
+  *
+  * If an `athleteId` is not in the map, `PhysioAligner` defaults its
+  * offset to `0L` (the session is assumed to start at `T0`).
+  */
+final case class AlignmentConfig(
+  sessionOffsets: Map[String, Long]
+)
 
 final case class MetricsRegisterConfig(
   kafkaToZio: Boolean,
@@ -94,6 +138,7 @@ final case class AppAppConfig(
 final case class AppConfig(
   kafka: KafkaConfig,
   window: WindowConfig,
+  alignment: AlignmentConfig,   // ← new: per-athlete session offsets
   metrics: MetricsConfig,
   app: AppAppConfig
 )
@@ -130,6 +175,7 @@ object ConfigLoader {
   val producer: URIO[AppConfig, KafkaProducerConfig] = ZIO.service[AppConfig].map(_.kafka.producer)
   val consumer: URIO[AppConfig, KafkaConsumerConfig] = ZIO.service[AppConfig].map(_.kafka.consumer)
   val window: URIO[AppConfig, WindowConfig]          = ZIO.service[AppConfig].map(_.window)
+  val alignment: URIO[AppConfig, AlignmentConfig]    = ZIO.service[AppConfig].map(_.alignment)
   val metrics: URIO[AppConfig, MetricsConfig]        = ZIO.service[AppConfig].map(_.metrics)
   val app: URIO[AppConfig, AppAppConfig]             = ZIO.service[AppConfig].map(_.app)
 }
