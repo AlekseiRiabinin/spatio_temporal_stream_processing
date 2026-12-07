@@ -1,227 +1,86 @@
 package cityrover.window
 
-import cityrover.model.TelemetryEvent
 
-
-/** Incremental accumulator types for the four tumbling event-time windows.
+/** The complete state of the two-stream window machine.
   *
-  * Each *window instance* — a specific `(roverId, windowType, windowEnd)`
-  * triple — has its own accumulator. This is the key difference from the
-  * earlier single-accumulator-per-rover-per-type design: an event for
-  * the 5s window `[100000, 105000)` goes into the accumulator keyed by
-  * `(roverId, W5s, 105000)`, and an event for `[105000, 110000)` goes
-  * into `(roverId, W5s, 110000)`. When the watermark crosses `105000`,
-  * the first accumulator fires and is removed; the second keeps filling.
+  * One `WindowState` per pipeline instance (or per fiber, if the pipeline
+  * uses `groupByKey` for fiber-per-key). It holds everything the window
+  * state machine needs to process events and fire windows:
   *
-  * The accumulators are constant-sized — they do NOT hold raw events.
-  * That's what makes the 5-minute window cheap on checkpoint/memory
-  * compared to a raw-event buffer.
+  *   - `spatialAccs`: one `SpatialAccumulator` per `(athleteId, windowEnd)`
+  *     for the spatial stream. Constant-sized per entry (running sums +
+  *     previous-value Options + last event reference).
   *
-  * The fields are chosen so `WindowAggregator.add` is a local update and
-  * `WindowAggregator.result` is a pure function of the accumulator. The
-  * "prev*" fields exist because some features depend on the previous
-  * element's value (jerk = Δaccel, turnRate = Δheading, distance via
-  * haversine between consecutive events).
+  *   - `physioAccs`: one `PhysioAccumulator` per `(athleteId, windowEnd)`
+  *     for the physiological stream. Dominated by the raw-sample vectors
+  *     (~30 KB per entry at 5s × 256 Hz). This is the largest state
+  *     component and the primary signal for the adaptive checkpointing
+  *     policy.
   *
-  * `lastEvent` is the most recent event merged into the accumulator.
-  * `EventTimeWindow` extracts it when a window fires, so
-  * `FeatureEnvelopeBuilder` can build an envelope from the true
-  * "latest event in the window" — not from the triggering event (which
-  * may be much later if the watermark advanced on a subsequent chunk).
+  *   - `joinBuffer`: one `JoinBufferEntry` per `(athleteId, windowEnd)`
+  *     where one stream's window has fired but the other's hasn't. Holds
+  *     whichever side arrived first until the other side completes the
+  *     pair. Size is a function of the **latency difference** between
+  *     the two streams, not their rate difference.
   *
-  * All timestamps (`lastSeenTs`) are in MILLISECONDS, event-time.
+  *   - `spatialWatermarks`: per-athlete watermark for the spatial stream.
+  *     Advanced on every spatial event; determines when a spatial
+  *     accumulator's window is ready to fire.
+  *
+  *   - `physioWatermarks`: per-athlete watermark for the physiological
+  *     stream. Advanced on every physio event.
+  *
+  * **Join watermark:** the window state machine uses
+  * `min(spatialWatermark(athleteId), physioWatermark(athleteId))` as the
+  * join watermark. A window fires only when the join watermark crosses
+  * its end — i.e., both streams have advanced past the window. The join
+  * buffer holds the first-arriving side until the second side is ready.
+  *
+  * **Checkpoint state:** the serialized `WindowState` is what the
+  * transform job's checkpoint coordinator snapshots. Its size is:
+  *
+  *   |spatialAccs| × ~200 bytes
+  *   + |physioAccs| × ~30 KB
+  *   + |joinBuffer| × ~250 bytes
+  *   + |spatialWatermarks| × ~16 bytes
+  *   + |physioWatermarks| × ~16 bytes
+  *
+  * For 18 sessions and ~2 in-flight windows per session, that's
+  * ~1 MB per pipeline instance, dominated by the physio accumulators.
+  * The adaptive policy's "state size" signal reads the serialized size
+  * of this object.
+  *
+  * **Thread safety:** `WindowState` is an immutable case class. The
+  * `EventTimeWindow` state machine transforms it functionally
+  * (`stepSpatial` / `stepPhysio` return a new `WindowState`). No mutable
+  * state, no locks. If the pipeline uses `groupByKey` for fiber-per-key,
+  * each fiber holds its own `WindowState` — no sharing between fibers.
+  *
+  * @param spatialAccs      spatial accumulators, keyed by (athleteId, windowEnd)
+  * @param physioAccs       physio accumulators, keyed by (athleteId, windowEnd)
+  * @param joinBuffer       join-buffer entries, keyed by (athleteId, windowEnd)
+  * @param spatialWatermarks per-athlete spatial watermark
+  * @param physioWatermarks  per-athlete physio watermark
   */
-
-// ============================================================
-// Per-window accumulators
-// ============================================================
-
-/** 5-second window accumulator (ultra-short term). */
-final case class Window5sAccumulator(
-  speedSum: Double,
-  speedMax: Double,
-  speedMin: Double,
-  count: Long,
-  firstHeading: Option[Double],
-  lastHeading: Option[Double],
-  distanceTraveled: Double,
-  prevLat: Option[Double],
-  prevLon: Option[Double],
-  lastSeenTs: Long,
-  lastEvent: Option[TelemetryEvent]
+final case class WindowState(
+  spatialAccs: Map[(String, Long), SpatialAccumulator],
+  physioAccs: Map[(String, Long), PhysioAccumulator],
+  joinBuffer: Map[(String, Long), JoinBufferEntry],
+  spatialWatermarks: WatermarkState,
+  physioWatermarks: WatermarkState
 )
 
-/** 30-second window accumulator (short term). */
-final case class Window30sAccumulator(
-  speedSum: Double,
-  speedSumSq: Double,
-  count: Long,
-  prevSpeed: Option[Double],
-  prevAccel: Option[Double],
-  accelSum: Double,
-  jerkSum: Double,
-  jerkCount: Long,
-  prevHeading: Option[Double],
-  turnSum: Double,
-  turnCount: Long,
-  stopsCount: Long,
-  distanceTraveled: Double,
-  prevLat: Option[Double],
-  prevLon: Option[Double],
-  lastSeenTs: Long,
-  lastEvent: Option[TelemetryEvent]
-)
+object WindowState:
 
-/** 1-minute window accumulator (medium term). */
-final case class Window1mAccumulator(
-  speedSum: Double,
-  speedSumSq: Double,
-  count: Long,
-  prevSpeed: Option[Double],
-  prevAccel: Option[Double],
-  accelSum: Double,
-  jerkSum: Double,
-  jerkCount: Long,
-  prevHeading: Option[Double],
-  turnSum: Double,
-  turnCount: Long,
-  idleCount: Long,
-  distanceTraveled: Double,
-  prevLat: Option[Double],
-  prevLon: Option[Double],
-  lastSeenTs: Long,
-  lastEvent: Option[TelemetryEvent]
-)
-
-/** 5-minute window accumulator (long term). */
-final case class Window5mAccumulator(
-  speedSum: Double,
-  speedSumSq: Double,
-  count: Long,
-  prevSpeed: Option[Double],
-  prevAccel: Option[Double],
-  accelSum: Double,
-  jerkSum: Double,
-  jerkCount: Long,
-  prevHeading: Option[Double],
-  turnSum: Double,
-  turnCount: Long,
-  idleCount: Long,
-  distanceTraveled: Double,
-  prevLat: Option[Double],
-  prevLon: Option[Double],
-  lastSeenTs: Long,
-  lastEvent: Option[TelemetryEvent]
-)
-
-// ============================================================
-// Empty accumulators
-// ============================================================
-
-object Window5sAccumulator:
-  val empty: Window5sAccumulator = Window5sAccumulator(
-    speedSum = 0.0,
-    speedMax = Double.MinValue,
-    speedMin = Double.MaxValue,
-    count = 0L,
-    firstHeading = None,
-    lastHeading = None,
-    distanceTraveled = 0.0,
-    prevLat = None,
-    prevLon = None,
-    lastSeenTs = Long.MinValue,
-    lastEvent = None
+  /** Empty state, before any event is processed.
+    *
+    * All maps empty, both watermark states empty. The first event (spatial
+    * or physio) populates its corresponding accumulator and watermark.
+    */
+  val empty: WindowState = WindowState(
+    spatialAccs       = Map.empty,
+    physioAccs        = Map.empty,
+    joinBuffer        = Map.empty,
+    spatialWatermarks = WatermarkState.empty,
+    physioWatermarks  = WatermarkState.empty
   )
-
-object Window30sAccumulator:
-  val empty: Window30sAccumulator = Window30sAccumulator(
-    speedSum = 0.0,
-    speedSumSq = 0.0,
-    count = 0L,
-    prevSpeed = None,
-    prevAccel = None,
-    accelSum = 0.0,
-    jerkSum = 0.0,
-    jerkCount = 0L,
-    prevHeading = None,
-    turnSum = 0.0,
-    turnCount = 0L,
-    stopsCount = 0L,
-    distanceTraveled = 0.0,
-    prevLat = None,
-    prevLon = None,
-    lastSeenTs = Long.MinValue,
-    lastEvent = None
-  )
-
-object Window1mAccumulator:
-  val empty: Window1mAccumulator = Window1mAccumulator(
-    speedSum = 0.0,
-    speedSumSq = 0.0,
-    count = 0L,
-    prevSpeed = None,
-    prevAccel = None,
-    accelSum = 0.0,
-    jerkSum = 0.0,
-    jerkCount = 0L,
-    prevHeading = None,
-    turnSum = 0.0,
-    turnCount = 0L,
-    idleCount = 0L,
-    distanceTraveled = 0.0,
-    prevLat = None,
-    prevLon = None,
-    lastSeenTs = Long.MinValue,
-    lastEvent = None
-  )
-
-object Window5mAccumulator:
-  val empty: Window5mAccumulator = Window5mAccumulator(
-    speedSum = 0.0,
-    speedSumSq = 0.0,
-    count = 0L,
-    prevSpeed = None,
-    prevAccel = None,
-    accelSum = 0.0,
-    jerkSum = 0.0,
-    jerkCount = 0L,
-    prevHeading = None,
-    turnSum = 0.0,
-    turnCount = 0L,
-    idleCount = 0L,
-    distanceTraveled = 0.0,
-    prevLat = None,
-    prevLon = None,
-    lastSeenTs = Long.MinValue,
-    lastEvent = None
-  )
-
-// ============================================================
-// Union type used by the state map
-// ============================================================
-
-/** Discriminated union of the four window accumulators. */
-sealed trait WindowAccumulator:
-  /** When was the last event merged into this accumulator? Event-time ms. */
-  def lastSeenTs: Long
-
-  /** The most recent event merged into this accumulator. Used by
-    * `EventTimeWindow.fireReadyWindows` to build a correct
-    * `FeatureEnvelope` from the true latest event in the window. */
-  def lastEvent: Option[TelemetryEvent]
-
-final case class Acc5s(state: Window5sAccumulator) extends WindowAccumulator:
-  def lastSeenTs: Long = state.lastSeenTs
-  def lastEvent: Option[TelemetryEvent] = state.lastEvent
-
-final case class Acc30s(state: Window30sAccumulator) extends WindowAccumulator:
-  def lastSeenTs: Long = state.lastSeenTs
-  def lastEvent: Option[TelemetryEvent] = state.lastEvent
-
-final case class Acc1m(state: Window1mAccumulator) extends WindowAccumulator:
-  def lastSeenTs: Long = state.lastSeenTs
-  def lastEvent: Option[TelemetryEvent] = state.lastEvent
-
-final case class Acc5m(state: Window5mAccumulator) extends WindowAccumulator:
-  def lastSeenTs: Long = state.lastSeenTs
-  def lastEvent: Option[TelemetryEvent] = state.lastEvent
