@@ -11,12 +11,12 @@ import zio.kafka.consumer.{
 import zio.kafka.serde.Serde
 import zio.stream.ZStream
 
-import cityrover.model.TelemetryEvent
-import cityrover.telemetry.Telemetry
+import cityrover.model.{PhysioEvent, TelemetryEvent}
+import cityrover.telemetry.{PhysioTelemetry, Telemetry}
 import cityrover.util.AppConfig
 
 
-/** A raw telemetry event paired with the timing context needed for
+/** A raw spatial event paired with the timing context needed for
   * latency metrics.
   *
   * ZIO counterpart of the Flink `StampedRecord[TelemetryEvent]`:
@@ -25,11 +25,23 @@ import cityrover.util.AppConfig
   *                skipped when t1Ms < 0.
   *   - `tSrcMs` : wall clock at the source boundary (when the record
   *                left the consumer), in ms since epoch.
-  *
-  * `offset` stays alongside so `Main` can commit after produce succeeds.
   */
-final case class StampedEvent(
+final case class StampedSpatialEvent(
   event: TelemetryEvent,
+  t1Ms: Long,
+  tSrcMs: Long
+)
+
+/** A raw physio event paired with the same timing context.
+  *
+  * The physio `event.ts` is **session-relative ms**, not epoch-ms.
+  * Alignment to the shared epoch-ms timeline happens in `Main`, via
+  * `PhysioAligner`, before the event enters the window state machine.
+  * This type carries the raw session-relative event plus the Kafka
+  * timing stamps; it does not carry the aligned ts.
+  */
+final case class StampedPhysioEvent(
+  event: PhysioEvent,
   t1Ms: Long,
   tSrcMs: Long
 )
@@ -37,7 +49,10 @@ final case class StampedEvent(
 
 object Consumer:
 
-  /** Build `ConsumerSettings` from the full `AppConfig`. */
+  /** Build `ConsumerSettings` from the full `AppConfig`. Both streams
+    * share the same settings (same broker, same group, same tuning);
+    * only the subscription topic differs.
+    */
   def settings(config: AppConfig): ConsumerSettings =
     ConsumerSettings(config.kafka.bootstrapServers.split(",").toList)
       .withGroupId(config.kafka.groupId)
@@ -47,49 +62,101 @@ object Consumer:
       .withProperty("enable.auto.commit", "false")
       .withClientId("feature-transform-zio")
 
-  /** Raw telemetry stream paired with its Kafka offset and timing context.
+  /** Spatial telemetry stream: protobuf `Telemetry` → `TelemetryEvent`.
     *
-    * `Main` uses:
-    *   - `stamped.t1Ms`   → kafka_to_flink_ms, latency_ms
-    *   - `stamped.tSrcMs` → queue_ms
-    *   - `offset`         → committed after produce succeeds
+    * The wire field `roverId` is renamed to `athleteId` at this
+    * boundary. The proto retains `roverId` for compatibility with the
+    * existing `rover-simulator` and `JsonToProtobufConnector`; the
+    * domain model uses the paper's vocabulary (`athleteId`).
     *
-    * No metrics are recorded here; the consumer's only job is
-    * "bytes → TelemetryEvent + timing + offset". Recorded once at the
-    * effect site (`Main`), which avoids duplicating metric registration
-    * across layers.
+    * The proto's `edgeId` and `routeId` fields are ignored (the domain
+    * type doesn't carry them; they're routing concepts, not athlete
+    * monitoring).
+    *
+    * Yields `(StampedSpatialEvent, Offset)`. The offset is committed
+    * by `Main` after the enriched record is produced.
     */
-  def streamWithOffsets(
+  def streamSpatial(
     config: AppConfig
-  ): ZStream[Consumer, Throwable, (StampedEvent, Offset)] =
+  ): ZStream[Consumer, Throwable, (StampedSpatialEvent, Offset)] =
     ZStream.serviceWithStream[Consumer] { consumer =>
       consumer
         .plainStream(
-          Subscription.topics(config.kafka.rawTopic),
+          Subscription.topics(config.kafka.spatialTopic),
           Serde.byteArray,
           Serde.byteArray
         )
-        .mapZIO { (record: CommittableRecord[Array[Byte], Array[Byte]]) =>
-          ZIO.attempt {
-            // Capture timings before the parse: t1 is the broker timestamp,
-            // tSrc is "now" at the source boundary. The parse cost itself
-            // is included in t_src → transform_start (queue_ms).
-            val t1Ms = record.record.timestamp()
-            val tSrcMs = java.lang.System.currentTimeMillis()
-
-            val proto = Telemetry.parseFrom(record.record.value())
-            val event = TelemetryEvent(
-              roverId = proto.roverId,
-              lat     = proto.lat.getOrElse(0.0),
-              lon     = proto.lon.getOrElse(0.0),
-              ts      = proto.ts,
-              speed   = proto.speed.getOrElse(0.0),
-              heading = proto.heading.getOrElse(0.0),
-              edgeId  = proto.edgeId.getOrElse(""),
-              routeId = proto.routeId.getOrElse("")
-            )
-
-            (StampedEvent(event, t1Ms, tSrcMs), record.offset)
-          }
+        .mapChunksZIO { chunk =>
+          ZIO.foreach(chunk) { record =>
+            ZIO.attempt {
+              val t1Ms = record.record.timestamp()
+              val tSrcMs = java.lang.System.currentTimeMillis()
+              val proto = Telemetry.parseFrom(record.record.value())
+              val event = TelemetryEvent(
+                athleteId = proto.roverId,
+                lat       = proto.lat.getOrElse(0.0),
+                lon       = proto.lon.getOrElse(0.0),
+                ts        = proto.ts,
+                speed     = proto.speed.getOrElse(0.0),
+                heading   = proto.heading.getOrElse(0.0)
+              )
+              (StampedSpatialEvent(event, t1Ms, tSrcMs), record.offset)
+            }
+          }.map(Chunk.fromIterable)
         }
     }
+
+  /** Physiological telemetry stream: protobuf `PhysioTelemetry` →
+    * `PhysioEvent`.
+    *
+    * The `athleteId` is carried through unchanged — the physio ingestion
+    * already produces it (from `record_id` at the JSON→protobuf
+    * converter, or from the source's `record_id` if the converter
+    * renames). No rename at this boundary.
+    *
+    * The event's `ts` is **session-relative ms**, not epoch-ms. The
+    * `PhysioAligner` in `Main` maps it to epoch-ms before the event
+    * enters the window state machine.
+    *
+    * All `optional` proto fields default to `0.0` / `false` on parse.
+    *
+    * Yields `(StampedPhysioEvent, Offset)`. The offset is committed by
+    * `Main` after the enriched record is produced.
+    */
+def streamPhysio(
+  config: AppConfig
+): ZStream[Consumer, Throwable, (StampedPhysioEvent, Offset)] =
+  ZStream.serviceWithStream[Consumer] { consumer =>
+    consumer
+      .plainStream(
+        Subscription.topics(config.kafka.physioTopic),
+        Serde.byteArray,
+        Serde.byteArray
+      )
+      .mapChunksZIO { chunk =>
+        ZIO.foreach(chunk) { record =>
+          ZIO.attempt {
+            val t1Ms = record.record.timestamp()
+            val tSrcMs = java.lang.System.currentTimeMillis()
+            val proto = PhysioTelemetry.parseFrom(record.record.value())
+            val event = PhysioEvent(
+              athleteId = proto.athleteId,
+              ts = proto.ts,
+              isRPeak = proto.isRPeak.getOrElse(false),
+              chestEcg = proto.chestEcg.getOrElse(0.0),
+              wristPpg = proto.wristPpg.getOrElse(0.0),
+              lowNoiseAccelX = proto.lowNoiseAccelX.getOrElse(0.0),
+              lowNoiseAccelY  = proto.lowNoiseAccelY.getOrElse(0.0),
+              lowNoiseAccelZ  = proto.lowNoiseAccelZ.getOrElse(0.0),
+              wideRangeAccelX = proto.wideRangeAccelX.getOrElse(0.0),
+              wideRangeAccelY = proto.wideRangeAccelY.getOrElse(0.0),
+              wideRangeAccelZ = proto.wideRangeAccelZ.getOrElse(0.0),
+              gyroX           = proto.gyroX.getOrElse(0.0),
+              gyroY           = proto.gyroY.getOrElse(0.0),
+              gyroZ           = proto.gyroZ.getOrElse(0.0)
+            )
+            (StampedPhysioEvent(event, t1Ms, tSrcMs), record.offset)
+          }
+        }.map(Chunk.fromIterable)
+      }
+  }

@@ -6,37 +6,42 @@ import zio._
 import zio.kafka.producer.{Producer, ProducerSettings}
 import zio.kafka.serde.Serde
 
-import cityrover.model.{EnrichedEvent, toProtobuf}
+import cityrover.model.{EnrichedAthleteEvent, toProtobuf}
 import cityrover.util.AppConfig
 
 
 object Producer:
 
-  /** Serde for `EnrichedEvent`.
+  /** Serde for `EnrichedAthleteEvent`.
     *
-    * Direction is `EnrichedEvent <-> Array[Byte]`:
-    *   - first lambda  (serialize)   : EnrichedEvent => Array[Byte], via `toProtobuf`
-    *   - second lambda (deserialize) : Array[Byte] => EnrichedEvent, unused by the producer
+    * Direction is `EnrichedAthleteEvent <-> Array[Byte]`:
+    *   - first lambda  (decode)  : Array[Byte] => EnrichedAthleteEvent,
+    *                               unused by the producer (fail-fast stub)
+    *   - second lambda (encode)  : EnrichedAthleteEvent => Array[Byte],
+    *                               via `toProtobuf`
     *
-    * The producer never deserializes; `Producer.make` requires a symmetric
-    * `Serde`, so the deserializer is a fail-fast stub. The writer job is the
-    * only consumer of `EnrichedTelemetryEvent` and handles the real parse.
+    * The producer never deserializes; `Producer.make` requires a
+    * symmetric `Serde`, so the decoder is a fail-fast stub. The writer
+    * job is the only consumer of `EnrichedTelemetryEvent` and handles
+    * the real parse.
     */
-  val enrichedSerde: Serde[Any, EnrichedEvent] =
-    Serde.byteArray.inmap[EnrichedEvent](
-      // decode: Array[Byte] => EnrichedEvent   (unused by the producer, fail-fast stub)
+  val enrichedSerde: Serde[Any, EnrichedAthleteEvent] =
+    Serde.byteArray.inmap[EnrichedAthleteEvent](
       _ => throw new UnsupportedOperationException(
-        "EnrichedEvent deserialization is not used by the producer; the writer job handles it"
+        "EnrichedAthleteEvent deserialization is not used by the producer; " +
+          "the writer job handles it"
       )
     )(
-      // encode: EnrichedEvent => Array[Byte]   (used by produceChunk)
       event => event.toProtobuf.toByteArray
     )
 
-  /** Key serde: `roverId` as UTF-8 bytes. Same as the Flink job's
-    * `RoverIdKeySchema` — same rover always hashes to the same partition.
+  /** Key serde: `athleteId` as UTF-8 bytes.
+    *
+    * Same athlete always hashes to the same partition, so per-athlete
+    * ordering holds within the enriched topic. The key is
+    * `event.envelope.athleteId` (see `produceChunk`).
     */
-  val roverIdSerde: Serde[Any, String] = Serde.string
+  val athleteIdSerde: Serde[Any, String] = Serde.string
 
   /** Build `ProducerSettings` from the full `AppConfig`.
     *
@@ -58,29 +63,29 @@ object Producer:
 
   /** Produce a chunk of enriched events to the enriched topic.
     *
-    * Key = `roverId`, value = protobuf bytes. Uses `produceChunk` (batch)
-    * rather than `produce` per record — at the 5-minute boundary, up to
-    * four events per rover fire simultaneously, and batching avoids
-    * per-record round-trips.
+    * Key = `athleteId`, value = protobuf bytes. Uses `produceChunk`
+    * (batch) rather than `produce` per record — a single window firing
+    * produces one `EnrichedAthleteEvent`, but a batch of windows (e.g.,
+    * at a shared boundary across multiple athletes) is produced together.
     *
-    * Returns the `RecordMetadata` for each produced record, so the caller
-    * (`Main`) can log or count delivery results.
+    * Returns the `RecordMetadata` for each produced record, so the
+    * caller (`Main`) can log or count delivery results.
     */
   def produceChunk(
     config: AppConfig,
-    events: Chunk[EnrichedEvent]
+    events: Chunk[EnrichedAthleteEvent]
   ): ZIO[Producer, Throwable, Chunk[RecordMetadata]] =
     if events.isEmpty then ZIO.succeed(Chunk.empty)
     else
-      val records: Chunk[ProducerRecord[String, EnrichedEvent]] =
+      val records: Chunk[ProducerRecord[String, EnrichedAthleteEvent]] =
         events.map { event =>
-          new ProducerRecord[String, EnrichedEvent](
+          new ProducerRecord[String, EnrichedAthleteEvent](
             config.kafka.enrichedTopic,
-            event.envelope.roverId,   // key = roverId
+            event.envelope.athleteId,   // key = athleteId
             event
           )
         }
 
       ZIO.serviceWithZIO[Producer] { producer =>
-        producer.produceChunk(records, roverIdSerde, enrichedSerde)
+        producer.produceChunk(records, athleteIdSerde, enrichedSerde)
       }

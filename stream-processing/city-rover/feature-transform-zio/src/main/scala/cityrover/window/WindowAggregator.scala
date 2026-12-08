@@ -255,7 +255,7 @@ object WindowAggregator:
   private def computeHeartRate(rPeaks: Vector[Long]): Double =
     if rPeaks.size < 2 then 0.0
     else
-      val rrIntervals = rPeaks.sliding(2).map { case Vector(a, b) => (b - a).toDouble }.toVector
+      val rrIntervals = rPeaks.zip(rPeaks.tail).map { case (a, b) => (b - a).toDouble }
       val meanRR = rrIntervals.sum / rrIntervals.size
       if meanRR > 0.0 then 60000.0 / meanRR else 0.0
 
@@ -267,8 +267,8 @@ object WindowAggregator:
   private def computeRmssd(rPeaks: Vector[Long]): Double =
     if rPeaks.size < 3 then 0.0
     else
-      val rrIntervals = rPeaks.sliding(2).map { case Vector(a, b) => (b - a).toDouble }.toVector
-      val rrDiffs = rrIntervals.sliding(2).map { case Vector(a, b) => b - a }.toVector
+      val rrIntervals = rPeaks.zip(rPeaks.tail).map { case (a, b) => (b - a).toDouble }
+      val rrDiffs     = rrIntervals.zip(rrIntervals.tail).map { case (a, b) => b - a }
       val meanSquared = rrDiffs.map(d => d * d).sum / rrDiffs.size
       math.sqrt(meanSquared)
 

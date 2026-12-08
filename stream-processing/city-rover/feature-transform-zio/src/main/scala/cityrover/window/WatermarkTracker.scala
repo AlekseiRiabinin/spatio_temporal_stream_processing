@@ -46,8 +46,10 @@ final case class WatermarkState(
   def watermarkFor(athleteId: String): Option[Long] = watermarks.get(athleteId)
   def lastEventFor(athleteId: String): Option[Long] = lastEventTs.get(athleteId)
 
+
 object WatermarkState:
   val empty: WatermarkState = WatermarkState(Map.empty, Map.empty, Map.empty)
+
 
 object WatermarkTracker:
 
