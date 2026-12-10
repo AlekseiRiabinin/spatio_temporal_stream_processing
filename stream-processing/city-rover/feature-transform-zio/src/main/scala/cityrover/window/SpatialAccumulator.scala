@@ -1,13 +1,13 @@
 package cityrover.window
 
-import cityrover.model.TelemetryEvent
+import cityrover.model.SpatialEvent
 
 
 /** Incremental accumulator for the spatial / motion stream.
   *
   * One accumulator per `(athleteId, windowEnd)`. Updated event-by-event
   * by `WindowAggregator.addSpatial`; converted to an
-  * `AthleteWindowPayload` by `WindowAggregator.resultSpatial` when the
+  * `SpatialWindowPayload` by `WindowAggregator.resultSpatial` when the
   * window fires.
   *
   * The accumulator is **constant-sized** — it does not hold raw events.
@@ -90,7 +90,7 @@ final case class SpatialAccumulator(
   prevLat: Option[Double],
   prevLon: Option[Double],
   lastSeenTs: Long,
-  lastEvent: Option[TelemetryEvent]
+  lastEvent: Option[SpatialEvent]
 )
 
 object SpatialAccumulator:

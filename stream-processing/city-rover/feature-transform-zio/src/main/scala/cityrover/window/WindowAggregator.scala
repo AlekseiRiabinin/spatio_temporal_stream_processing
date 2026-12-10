@@ -1,10 +1,10 @@
 package cityrover.window
 
 import cityrover.model.{
-  AthleteWindowPayload,
+  SpatialWindowPayload,
   PhysioEvent,
   PhysioWindowPayload,
-  TelemetryEvent
+  SpatialEvent
 }
 import cityrover.util.GeoUtils.haversine
 
@@ -14,11 +14,11 @@ import cityrover.util.GeoUtils.haversine
   * Four functions, two per stream:
   *
   *   Spatial:
-  *     - `addSpatial(acc, ev)`    : fold a spatial event into its accumulator
-  *     - `resultSpatial(acc, wEnd)` : convert the accumulator to `AthleteWindowPayload`
+  *     - `addSpatial(acc, ev)`      : fold a spatial event into its accumulator
+  *     - `resultSpatial(acc, wEnd)` : convert the accumulator to `SpatialWindowPayload`
   *
   *   Physiological:
-  *     - `addPhysio(acc, ev)`     : fold a physio event into its accumulator
+  *     - `addPhysio(acc, ev)`      : fold a physio event into its accumulator
   *     - `resultPhysio(acc, wEnd)` : convert the accumulator to `PhysioWindowPayload`
   *
   * The spatial formulas are the union of the previous four window
@@ -57,7 +57,7 @@ object WindowAggregator:
     * window state machine can detect idleness and build the envelope
     * from the true last event.
     */
-  def addSpatial(acc: SpatialAccumulator, ev: TelemetryEvent): SpatialAccumulator =
+  def addSpatial(acc: SpatialAccumulator, ev: SpatialEvent): SpatialAccumulator =
     val newAccel: Option[Double] =
       acc.prevSpeed.map(prev => ev.speed - prev)
 
@@ -118,7 +118,7 @@ object WindowAggregator:
   def resultSpatial(
     acc: SpatialAccumulator,
     windowEndTs: Long
-  ): AthleteWindowPayload =
+  ): SpatialWindowPayload =
     val count = acc.count
     val speedAvg =
       if count > 0 then acc.speedSum / count else 0.0
@@ -136,11 +136,11 @@ object WindowAggregator:
     val headingChange =
       (acc.firstHeading, acc.lastHeading) match
         case (Some(first), Some(last)) => math.abs(last - first)
-        case _                          => 0.0
+        case _                         => 0.0
     val idleRatio =
       if count > 0 then acc.stopsCount.toDouble / count.toDouble else 0.0
 
-    AthleteWindowPayload(
+    SpatialWindowPayload(
       speedAvg        = speedAvg,
       speedStd        = speedStd,
       speedMax        = if count > 0 then acc.speedMax else 0.0,

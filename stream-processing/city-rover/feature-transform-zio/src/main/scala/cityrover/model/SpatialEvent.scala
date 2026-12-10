@@ -21,7 +21,7 @@ package cityrover.model
   * This is a spatial-only domain model. Physiological events
   * are represented independently by PhysioEvent.
   */
-final case class TelemetryEvent(
+final case class SpatialEvent(
   athleteId: String,
   ts: Long,
   lat: Double,

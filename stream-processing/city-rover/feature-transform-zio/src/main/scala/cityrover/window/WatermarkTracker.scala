@@ -55,7 +55,7 @@ object WatermarkTracker:
 
   /** Advance the watermark for one athlete on an incoming event.
     *
-    * Called once per event (`TelemetryEvent` or `PhysioEvent`) as it
+    * Called once per event (`SpatialEvent` or `PhysioEvent`) as it
     * enters the window state machine. `EventTimeWindow.stepSpatial`
     * calls this with the spatial `WatermarkState`; `stepPhysio` calls
     * it with the physio `WatermarkState`.

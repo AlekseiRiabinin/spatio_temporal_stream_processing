@@ -1,7 +1,7 @@
 package cityrover.window
 
 import cityrover.model.{
-  AthleteWindowPayload,
+  SpatialWindowPayload,
   FeatureEnvelope,
   PhysioWindowPayload
 }
@@ -17,7 +17,7 @@ import cityrover.model.{
   * Two cases:
   *
   *   - `WaitingForPhysio`: the spatial side has fired (or is ready),
-  *     holding a complete `FeatureEnvelope` + `AthleteWindowPayload`.
+  *     holding a complete `FeatureEnvelope` + `SpatialWindowPayload`.
   *     The physio side hasn't arrived yet. The entry waits for the
   *     physio accumulator to be present in `WindowState.physioAccs`
   *     for the same key, then the window fires.
@@ -61,7 +61,7 @@ enum JoinBufferEntry:
   /** The spatial side is ready; waiting for the physio side. */
   case WaitingForPhysio(
     envelope: FeatureEnvelope,
-    features: AthleteWindowPayload
+    spatial: SpatialWindowPayload
   )
 
   /** The physio side is ready; waiting for the spatial side. */

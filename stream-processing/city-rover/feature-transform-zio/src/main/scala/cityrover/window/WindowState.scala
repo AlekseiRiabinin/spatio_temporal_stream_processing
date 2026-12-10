@@ -39,7 +39,7 @@ package cityrover.window
   * **Checkpoint state:** the serialized `WindowState` is what the
   * transform job's checkpoint coordinator snapshots. Its size is:
   *
-  *   |spatialAccs| × ~200 bytes
+  *   + |spatialAccs| × ~200 bytes
   *   + |physioAccs| × ~30 KB
   *   + |joinBuffer| × ~250 bytes
   *   + |spatialWatermarks| × ~16 bytes
@@ -56,9 +56,9 @@ package cityrover.window
   * state, no locks. If the pipeline uses `groupByKey` for fiber-per-key,
   * each fiber holds its own `WindowState` — no sharing between fibers.
   *
-  * @param spatialAccs      spatial accumulators, keyed by (athleteId, windowEnd)
-  * @param physioAccs       physio accumulators, keyed by (athleteId, windowEnd)
-  * @param joinBuffer       join-buffer entries, keyed by (athleteId, windowEnd)
+  * @param spatialAccs       spatial accumulators, keyed by (athleteId, windowEnd)
+  * @param physioAccs        physio accumulators, keyed by (athleteId, windowEnd)
+  * @param joinBuffer        join-buffer entries, keyed by (athleteId, windowEnd)
   * @param spatialWatermarks per-athlete spatial watermark
   * @param physioWatermarks  per-athlete physio watermark
   */

@@ -1,7 +1,7 @@
 package cityrover.model
 
 import cityrover.telemetry.{
-  AthleteWindowFeatures,
+  SpatialWindowFeatures,
   EnrichedTelemetryEvent,
   PhysioWindowFeatures
 }
@@ -10,7 +10,7 @@ import cityrover.telemetry.{
 /** One enriched record per (athlete, window) firing.
   *
   * Carries both modalities:
-  *   - `features` — spatial / motion aggregates (`AthleteWindowPayload`)
+  *   - `spatial`  — spatial / motion aggregates (`SpatialWindowPayload`)
   *   - `physio`   — physiological aggregates (`PhysioWindowPayload`)
   *
   * The single `EnrichedAthleteEvent` replaces the previous four-window
@@ -28,13 +28,13 @@ import cityrover.telemetry.{
   *
   * `toProtobuf` is a single fill: no `oneof` dispatch, no subtype
   * match. The proto's `EnrichedTelemetryEvent` has one `features`
-  * field (`AthleteWindowFeatures`) and one `physio` field
+  * field (`SpatialWindowFeatures`) and one `physio` field
   * (`PhysioWindowFeatures`), both of which are populated directly from
   * the case-class fields.
   */
 final case class EnrichedAthleteEvent(
   envelope: FeatureEnvelope,
-  features: AthleteWindowPayload,
+  spatial: SpatialWindowPayload,
   physio: PhysioWindowPayload
 )
 
@@ -56,19 +56,19 @@ extension (e: EnrichedAthleteEvent)
       heading = e.envelope.heading,
 
       // Spatial / motion aggregates
-      features = Some(AthleteWindowFeatures(
-        speedAvg        = e.features.speedAvg,
-        speedStd        = e.features.speedStd,
-        speedMax        = e.features.speedMax,
-        speedMin        = e.features.speedMin,
-        accelerationAvg = e.features.accelerationAvg,
-        jerkAvg         = e.features.jerkAvg,
-        turnRateAvg     = e.features.turnRateAvg,
-        headingChange   = e.features.headingChange,
-        stopsCount      = e.features.stopsCount,
-        distance        = e.features.distance,
-        idleRatio       = e.features.idleRatio,
-        updatedAt       = e.features.updatedAt
+      spatial = Some(SpatialWindowFeatures(
+        speedAvg        = e.spatial.speedAvg,
+        speedStd        = e.spatial.speedStd,
+        speedMax        = e.spatial.speedMax,
+        speedMin        = e.spatial.speedMin,
+        accelerationAvg = e.spatial.accelerationAvg,
+        jerkAvg         = e.spatial.jerkAvg,
+        turnRateAvg     = e.spatial.turnRateAvg,
+        headingChange   = e.spatial.headingChange,
+        stopsCount      = e.spatial.stopsCount,
+        distance        = e.spatial.distance,
+        idleRatio       = e.spatial.idleRatio,
+        updatedAt       = e.spatial.updatedAt
       )),
 
       // Physiological aggregates

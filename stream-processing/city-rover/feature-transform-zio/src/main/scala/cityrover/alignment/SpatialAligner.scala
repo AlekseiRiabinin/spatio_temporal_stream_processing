@@ -2,7 +2,7 @@ package cityrover.alignment
 
 import zio._
 
-import cityrover.model.TelemetryEvent
+import cityrover.model.SpatialEvent
 
 
 /** Captures `T0` from the first spatial event.
@@ -34,7 +34,7 @@ final class SpatialAligner(t0Ref: Ref[Option[Long]]):
     * idempotent — if `T0` is already set, the update is a no-op
     * (`orElse` keeps the existing value).
     */
-  def align(event: TelemetryEvent): UIO[TelemetryEvent] =
+  def align(event: SpatialEvent): UIO[SpatialEvent] =
     t0Ref
       .update(_.orElse(Some(event.ts)))
       .as(event)

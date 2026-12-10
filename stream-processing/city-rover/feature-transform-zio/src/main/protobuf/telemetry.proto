@@ -24,7 +24,7 @@ option (scalapb.options) = {
 // sees `roverId`.
 //
 // `edgeId` and `routeId` are carried by the connector but
-// ignored by the transform job (the domain `TelemetryEvent`
+// ignored by the transform job (the domain `SpatialEvent`
 // drops them). They stay in the wire format because removing
 // them would require changing the connector, which is out of
 // scope.
@@ -136,7 +136,7 @@ message PhysioWindowFeatures {
 // Enriched event — one record per (athlete, window) firing.
 //
 // Single tumbling window, configured at `cityrover.window.sizeMs`.
-// Carries BOTH modalities (spatial snapshot + motion aggregate +
+// Carries BOTH modalities (spatial snapshot + spatial aggregate +
 // physiological aggregate), produced by the two-stream join in
 // feature-transform-zio.
 //
@@ -163,7 +163,7 @@ message EnrichedTelemetryEvent {
   double heading = 24;
 
   // Spatial / motion aggregates
-  AthleteWindowFeatures features = 30;
+  SpatialWindowFeatures spatial = 30;
 
   // Physiological aggregates
   PhysioWindowFeatures physio = 31;
@@ -178,7 +178,7 @@ message EnrichedTelemetryEvent {
 // ============================================================
 // Spatial / motion window aggregates.
 // ============================================================
-message AthleteWindowFeatures {
+message SpatialWindowFeatures {
   double speedAvg        = 1;
   double speedStd        = 2;
   double speedMax        = 3;

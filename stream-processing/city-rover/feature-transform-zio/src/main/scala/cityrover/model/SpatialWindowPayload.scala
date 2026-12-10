@@ -53,7 +53,7 @@ package cityrover.model
   * accumulators (for `prevSpeed`, `prevHeading`, etc.), not in the
   * payload.
   */
-final case class AthleteWindowPayload(
+final case class SpatialWindowPayload(
   speedAvg: Double,
   speedStd: Double,
   speedMax: Double,

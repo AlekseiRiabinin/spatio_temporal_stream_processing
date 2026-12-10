@@ -2,12 +2,11 @@ package cityrover
 
 import zio._
 import zio.http._
-import zio.kafka.consumer.Consumer
-import zio.kafka.consumer.OffsetBatch
+import zio.kafka.consumer.{Consumer, Offset, OffsetBatch}
 import zio.kafka.producer.Producer
-import zio.kafka.consumer.Offset
 import zio.metrics.connectors.prometheus.PrometheusPublisher
 import zio.metrics.connectors.{MetricsConfig => ZioMetricsConfig, prometheus}
+import zio.metrics.Metric
 import zio.metrics.Metric.Histogram
 import zio.stream.ZStream
 
@@ -23,7 +22,7 @@ import cityrover.model.{
   EnrichedAthleteEvent,
   FeatureEnvelope,
   PhysioEvent,
-  TelemetryEvent
+  SpatialEvent
 }
 import cityrover.util.{AppConfig, ConfigLoader}
 import cityrover.window.{EventTimeWindow, WindowState}
@@ -31,18 +30,12 @@ import cityrover.window.{EventTimeWindow, WindowState}
 
 object Main extends ZIOAppDefault:
 
-  /** Build the shared `FeatureEnvelope` for a fired window.
-    *
-    * `lastEvent` is the true last spatial event in the window,
-    * extracted from the spatial accumulator's `lastEvent` by
-    * `EventTimeWindow.fireWhenReady`. `windowEndTs` is the event-time
-    * boundary in epoch-ms.
-    *
-    * The `FeatureEnvelope` carries the spatial snapshot and metadata;
-    * the physio aggregate lives in `EnrichedAthleteEvent.physio`.
-    */
+  // ============================================================
+  // Envelope construction
+  // ============================================================
+
   private def envelopeFor(
-    lastEvent: TelemetryEvent,
+    lastEvent: SpatialEvent,
     windowEndTs: Long
   ): FeatureEnvelope =
     FeatureEnvelope(
@@ -59,8 +52,15 @@ object Main extends ZIOAppDefault:
       processingTimeMs = 0L
     )
 
-  /** Metric registrations, built once at pipeline construction. */
-  private final case class Metrics(
+  // ============================================================
+  // Metrics
+  // ============================================================
+
+  /** Per-stream metric registrations. Two instances are built (one for
+    * the spatial stream, one for the physio stream), each tagged with a
+    * `stream` label so Prometheus can separate the two series.
+    */
+  private final case class StreamMetrics(
     kafkaToZio: Histogram[Double],
     queue: Histogram[Double],
     transform: Histogram[Double],
@@ -68,19 +68,38 @@ object Main extends ZIOAppDefault:
     latency: Histogram[Double]
   )
 
+  private def buildStreamMetrics(
+    config: AppConfig,
+    stream: String
+  ): StreamMetrics =
+    StreamMetrics(
+      kafkaToZio = LatencyMetrics.kafkaToZioMs(config.metrics, "transform", stream),
+      queue      = LatencyMetrics.queueMs(config.metrics, "transform", stream),
+      transform  = LatencyMetrics.transformMs(config.metrics, "transform", stream),
+      emit       = LatencyMetrics.emitMs(config.metrics, "transform", stream),
+      latency    = LatencyMetrics.latencyMs(config.metrics, "transform", stream)
+    )
+
+  private final case class Metrics(
+    spatial: StreamMetrics,
+    physio: StreamMetrics,
+    droppedHalfPairs: Metric.Counter[Long]
+  )
+
   private def buildMetrics(config: AppConfig): Metrics =
     Metrics(
-      kafkaToZio = LatencyMetrics.kafkaToZioMs(config.metrics, "transform"),
-      queue      = LatencyMetrics.queueMs(config.metrics, "transform"),
-      transform  = LatencyMetrics.transformMs(config.metrics, "transform"),
-      emit       = LatencyMetrics.emitMs(config.metrics, "transform"),
-      latency    = LatencyMetrics.latencyMs(config.metrics, "transform")
+      spatial          = buildStreamMetrics(config, "spatial"),
+      physio           = buildStreamMetrics(config, "physio"),
+      droppedHalfPairs = LatencyMetrics.droppedHalfPairs(config.metrics, "transform")
     )
+
+  // ============================================================
+  // Input event ADT
+  // ============================================================
 
   /** A fired enriched event with the timing context of the input pair
     * that triggered it. Used to record `emit_ms` / `latency_ms` per
-    * fired event, using that event's own timings (not the chunk's
-    * first pair).
+    * fired event, using that event's own timings.
     */
   private final case class FiredWithTiming(
     event: EnrichedAthleteEvent,
@@ -90,25 +109,23 @@ object Main extends ZIOAppDefault:
     tTransformDoneMs: Long
   )
 
-  /** The two streams merged into a single `Either` stream.
+  /** The two streams merged into a single `InputEvent` stream.
     *
-    * The spatial stream's events come through `Left`, the physio
-    * stream's through `Right`. Each event carries its own timing
+    * The spatial stream's events come through `SpatialInput`, the
+    * physio stream's through `PhysioInput`. Each carries its own timing
     * context (t1Ms, tSrcMs) and its offset (for commit after produce).
     *
-    * The spatial events are already epoch-ms. The physio events are
-    * passed through `PhysioAligner` before merging, so their `ts` is
-    * epoch-ms by the time they reach `mapAccum`.
+    * Spatial events are already epoch-ms. Physio events are passed
+    * through `PhysioAligner` before merging, so their `ts` is epoch-ms
+    * by the time they reach `mapAccum`.
     */
   private sealed trait InputEvent
-
   private final case class SpatialInput(
-    event: TelemetryEvent,
+    event: SpatialEvent,
     t1Ms: Long,
     tSrcMs: Long,
     offset: Offset
   ) extends InputEvent
-
   private final case class PhysioInput(
     event: PhysioEvent,
     t1Ms: Long,
@@ -116,7 +133,10 @@ object Main extends ZIOAppDefault:
     offset: Offset
   ) extends InputEvent
 
-  /** Merge the two aligned streams into one `InputEvent` stream. */
+  // ============================================================
+  // Merged input stream
+  // ============================================================
+
   private def mergedInput(
     config: AppConfig,
     spatialAligner: SpatialAligner,
@@ -136,18 +156,27 @@ object Main extends ZIOAppDefault:
 
     val physio: ZStream[Consumer, Throwable, InputEvent] =
       KafkaConsumer
-        .streamSpatial(config)
+        .streamPhysio(config)
         .mapChunksZIO { chunk =>
-          ZIO.foreach(chunk) { case (stamped: StampedSpatialEvent, offset) =>
-            spatialAligner.align(stamped.event).map { aligned =>
-              SpatialInput(aligned, stamped.t1Ms, stamped.tSrcMs, offset): InputEvent
+          ZIO.foreach(chunk) { case (stamped: StampedPhysioEvent, offset) =>
+            physioAligner.align(stamped.event).map { aligned =>
+              PhysioInput(aligned, stamped.t1Ms, stamped.tSrcMs, offset): InputEvent
             }
           }.map(Chunk.fromIterable)
         }
 
     spatial.merge(physio)
 
-  /** The pipeline: consume both streams → join/window → produce → commit. */
+  // ============================================================
+  // Pipeline
+  // ============================================================
+
+  /** Select the per-stream metrics for an `InputEvent`. */
+  private def streamMetricsOf(metrics: Metrics, input: InputEvent): StreamMetrics =
+    input match
+      case _: SpatialInput => metrics.spatial
+      case _: PhysioInput  => metrics.physio
+
   private def pipeline(
     config: AppConfig,
     metrics: Metrics,
@@ -162,22 +191,15 @@ object Main extends ZIOAppDefault:
           input match
             case SpatialInput(event, _, _, _) =>
               EventTimeWindow.stepSpatial(
-                state,
-                event,
-                config.window,
-                tTransformStartMs,
-                envelopeFor
+                state, event, config.window, tTransformStartMs, envelopeFor
               )
             case PhysioInput(event, _, _, _) =>
               EventTimeWindow.stepPhysio(
-                state,
-                event,
-                config.window,
-                tTransformStartMs,
-                envelopeFor
+                state, event, config.window, tTransformStartMs, envelopeFor
               )
 
         val tTransformDoneMs = java.lang.System.currentTimeMillis()
+
         val (t1Ms, tSrcMs, offset) = input match
           case SpatialInput(_, t1, tSrc, off) => (t1, tSrc, off)
           case PhysioInput(_,  t1, tSrc, off) => (t1, tSrc, off)
@@ -185,48 +207,62 @@ object Main extends ZIOAppDefault:
         val firedWithTiming: Chunk[FiredWithTiming] =
           fired.map(ev =>
             FiredWithTiming(
-              event              = ev,
-              t1Ms               = t1Ms,
-              tSrcMs             = tSrcMs,
-              tTransformStartMs  = tTransformStartMs,
-              tTransformDoneMs   = tTransformDoneMs
+              event             = ev,
+              t1Ms              = t1Ms,
+              tSrcMs            = tSrcMs,
+              tTransformStartMs = tTransformStartMs,
+              tTransformDoneMs  = tTransformDoneMs
             )
           )
 
         (
           newState,
-          (offset, t1Ms, tSrcMs, tTransformStartMs, tTransformDoneMs, firedWithTiming)
+          (offset, t1Ms, tSrcMs, tTransformStartMs, tTransformDoneMs, input, firedWithTiming)
         )
       }
       .mapChunksZIO { chunk =>
         val pairs = chunk.toSeq
 
         val allOffsets = OffsetBatch(pairs.map(_._1))
-        val allFired   = pairs.flatMap(_._6)
+        val allFired   = pairs.flatMap(_._7)    // ← 7th element is firedWithTiming
 
         // queue_ms / transform_ms / kafka_to_zio_ms: one observation
-        // per consumed event, using that pair's timing.
+        // per consumed event, using that pair's timing and the
+        // per-stream metrics.
         val elementMetrics: ZIO[Any, Nothing, Unit] =
-          ZIO.foreachDiscard(pairs) { case (_, t1Ms, tSrcMs, tStart, tDone, _) =>
-            val k2z =
-              if t1Ms >= 0L then
-                metrics.kafkaToZio.update((tSrcMs - t1Ms).toDouble)
-              else ZIO.unit
-            val q = metrics.queue.update((tStart - tSrcMs).toDouble)
-            val t = metrics.transform.update((tDone - tStart).toDouble)
-            k2z *> q *> t
+          ZIO.foreachDiscard(pairs) {
+            case (_, t1Ms, tSrcMs, tStart, tDone, input, _) =>
+              val sm = streamMetricsOf(metrics, input)
+              val k2z =
+                if t1Ms >= 0L then
+                  sm.kafkaToZio.update((tSrcMs - t1Ms).toDouble)
+                else ZIO.unit
+              val q = sm.queue.update((tStart - tSrcMs).toDouble)
+              val t = sm.transform.update((tDone - tStart).toDouble)
+              k2z *> q *> t
           }
 
-        // emit_ms / latency_ms: one observation per fired event.
+        // emit_ms / latency_ms: one observation per fired event, using
+        // the per-stream metrics of the input that fired it. We need
+        // to know which stream the firing pair came from — the
+        // `FiredWithTiming` doesn't carry it, so we look up the pair's
+        // input type. Simpler: record `emit`/`latency` on the
+        // `spatial` metrics for spatial-sourced fires and `physio`
+        // metrics for physio-sourced fires. Since a window fires when
+        // the *second* stream's event arrives (whichever side came
+        // second), the stream is determined by the pair that fired.
         val tSinkEnqueueMs = java.lang.System.currentTimeMillis()
         val firedMetrics: ZIO[Any, Nothing, Unit] =
-          ZIO.foreachDiscard(allFired) { f =>
-            val e = metrics.emit.update((tSinkEnqueueMs - f.tTransformDoneMs).toDouble)
-            val l =
-              if f.t1Ms >= 0L then
-                metrics.latency.update((tSinkEnqueueMs - f.t1Ms).toDouble)
-              else ZIO.unit
-            e *> l
+          ZIO.foreachDiscard(pairs) { case (_, t1Ms, _, _, _, input, fired) =>
+            val sm = streamMetricsOf(metrics, input)
+            ZIO.foreachDiscard(fired) { f =>
+              val e = sm.emit.update((tSinkEnqueueMs - f.tTransformDoneMs).toDouble)
+              val l =
+                if f.t1Ms >= 0L then
+                  sm.latency.update((tSinkEnqueueMs - f.t1Ms).toDouble)
+                else ZIO.unit
+              e *> l
+            }
           }
 
         val firedEvents: Chunk[EnrichedAthleteEvent] =
@@ -243,7 +279,10 @@ object Main extends ZIOAppDefault:
       }
       .drain
 
-  /** HTTP endpoint that serves Prometheus metrics. */
+  // ============================================================
+  // Metrics HTTP server
+  // ============================================================
+
   private val metricsRoute: Routes[PrometheusPublisher, Response] =
     Routes(
       Method.GET / "metrics" ->
@@ -251,6 +290,10 @@ object Main extends ZIOAppDefault:
           ZIO.serviceWithZIO[PrometheusPublisher](_.get.map(Response.text))
         )
     )
+
+  // ============================================================
+  // Run
+  // ============================================================
 
   override def run: ZIO[ZIOAppArgs & Scope, Any, Any] =
     (for
@@ -262,7 +305,7 @@ object Main extends ZIOAppDefault:
         s"enriched=${config.kafka.enrichedTopic}, " +
         s"metricsPort=${config.metrics.httpPort}"
       )
-      metrics = buildMetrics(config)
+      metrics          = buildMetrics(config)
       consumerSettings = KafkaConsumer.settings(config)
       producerSettings = KafkaProducer.settings(config)
 

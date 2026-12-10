@@ -1,14 +1,15 @@
 package cityrover.window
 
 import zio.Chunk
+import scala.collection.mutable.ArrayBuffer
 
 import cityrover.model.{
-  AthleteWindowPayload,
+  SpatialWindowPayload,
   EnrichedAthleteEvent,
   FeatureEnvelope,
   PhysioEvent,
   PhysioWindowPayload,
-  TelemetryEvent
+  SpatialEvent
 }
 import cityrover.util.WindowConfig
 
@@ -56,10 +57,10 @@ object EventTimeWindow:
     */
   def stepSpatial(
     state: WindowState,
-    event: TelemetryEvent,
+    event: SpatialEvent,
     config: WindowConfig,
     nowWallClockMs: Long,
-    envelopeFor: (TelemetryEvent, Long) => FeatureEnvelope
+    envelopeFor: (SpatialEvent, Long) => FeatureEnvelope
   ): (WindowState, Chunk[EnrichedAthleteEvent]) =
     val athleteId = event.athleteId
     val windowEnd = windowEndFor(event.ts, config)
@@ -113,7 +114,7 @@ object EventTimeWindow:
     event: PhysioEvent,
     config: WindowConfig,
     nowWallClockMs: Long,
-    envelopeFor: (TelemetryEvent, Long) => FeatureEnvelope
+    envelopeFor: (SpatialEvent, Long) => FeatureEnvelope
   ): (WindowState, Chunk[EnrichedAthleteEvent]) =
     val athleteId = event.athleteId
     val windowEnd = windowEndFor(event.ts, config)
@@ -169,14 +170,14 @@ object EventTimeWindow:
     state: WindowState,
     config: WindowConfig,
     nowWallClockMs: Long,
-    envelopeFor: (TelemetryEvent, Long) => FeatureEnvelope
+    envelopeFor: (SpatialEvent, Long) => FeatureEnvelope
   ): (WindowState, Chunk[EnrichedAthleteEvent]) =
     val athletes: Set[String] =
       state.spatialWatermarks.lastEventTs.keySet ++
         state.physioWatermarks.lastEventTs.keySet
 
     var current = state
-    val fired = scala.collection.mutable.ArrayBuffer.empty[EnrichedAthleteEvent]
+    val fired = ArrayBuffer.empty[EnrichedAthleteEvent]
 
     athletes.foreach { athleteId =>
       val spatialWmAfter =
@@ -250,7 +251,7 @@ object EventTimeWindow:
     spatialWm: WatermarkState,
     physioWm: WatermarkState,
     athleteId: String,
-    envelopeFor: (TelemetryEvent, Long) => FeatureEnvelope
+    envelopeFor: (SpatialEvent, Long) => FeatureEnvelope
   ): (
     Map[(String, Long), SpatialAccumulator],
     Map[(String, Long), PhysioAccumulator],
@@ -285,12 +286,12 @@ object EventTimeWindow:
               // Both sides present — fire.
               val lastSpatialEvent = sAcc.lastEvent.get   // safe: guarded by isDefined
               val envelope = envelopeFor(lastSpatialEvent, windowEnd)
-              val features = WindowAggregator.resultSpatial(sAcc, windowEnd)
+              val spatial = WindowAggregator.resultSpatial(sAcc, windowEnd)
               val physio   = WindowAggregator.resultPhysio(pAcc, windowEnd)
 
               fired += EnrichedAthleteEvent(
                 envelope = envelope,
-                features = features,
+                spatial  = spatial,
                 physio   = physio
               )
 
@@ -302,10 +303,10 @@ object EventTimeWindow:
               // Spatial is ready, physio isn't. Buffer the spatial side.
               val lastEvent = sAcc.lastEvent.get   // safe: guarded by isDefined
               val envelope  = envelopeFor(lastEvent, windowEnd)
-              val features  = WindowAggregator.resultSpatial(sAcc, windowEnd)
+              val spatial  = WindowAggregator.resultSpatial(sAcc, windowEnd)
               remainingBuffer = remainingBuffer.updated(
                 key,
-                JoinBufferEntry.WaitingForPhysio(envelope, features)
+                JoinBufferEntry.WaitingForPhysio(envelope, spatial)
               )
 
             case (None, Some(pAcc)) =>

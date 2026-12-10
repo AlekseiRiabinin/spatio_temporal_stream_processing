@@ -11,7 +11,7 @@ import zio.kafka.consumer.{
 import zio.kafka.serde.Serde
 import zio.stream.ZStream
 
-import cityrover.model.{PhysioEvent, TelemetryEvent}
+import cityrover.model.{PhysioEvent, SpatialEvent}
 import cityrover.telemetry.{PhysioTelemetry, Telemetry}
 import cityrover.util.AppConfig
 
@@ -19,7 +19,7 @@ import cityrover.util.AppConfig
 /** A raw spatial event paired with the timing context needed for
   * latency metrics.
   *
-  * ZIO counterpart of the Flink `StampedRecord[TelemetryEvent]`:
+  * ZIO counterpart of the Flink `StampedRecord[SpatialEvent]`:
   *   - `t1Ms`   : Kafka broker timestamp (ms since epoch). May be -1 if
   *                the broker doesn't set one; metrics that need it are
   *                skipped when t1Ms < 0.
@@ -27,7 +27,7 @@ import cityrover.util.AppConfig
   *                left the consumer), in ms since epoch.
   */
 final case class StampedSpatialEvent(
-  event: TelemetryEvent,
+  event: SpatialEvent,
   t1Ms: Long,
   tSrcMs: Long
 )
@@ -62,7 +62,7 @@ object Consumer:
       .withProperty("enable.auto.commit", "false")
       .withClientId("feature-transform-zio")
 
-  /** Spatial telemetry stream: protobuf `Telemetry` → `TelemetryEvent`.
+  /** Spatial telemetry stream: protobuf `Telemetry` → `SpatialEvent`.
     *
     * The wire field `roverId` is renamed to `athleteId` at this
     * boundary. The proto retains `roverId` for compatibility with the
@@ -92,7 +92,7 @@ object Consumer:
               val t1Ms = record.record.timestamp()
               val tSrcMs = java.lang.System.currentTimeMillis()
               val proto = Telemetry.parseFrom(record.record.value())
-              val event = TelemetryEvent(
+              val event = SpatialEvent(
                 athleteId = proto.roverId,
                 lat       = proto.lat.getOrElse(0.0),
                 lon       = proto.lon.getOrElse(0.0),
@@ -123,40 +123,40 @@ object Consumer:
     * Yields `(StampedPhysioEvent, Offset)`. The offset is committed by
     * `Main` after the enriched record is produced.
     */
-def streamPhysio(
-  config: AppConfig
-): ZStream[Consumer, Throwable, (StampedPhysioEvent, Offset)] =
-  ZStream.serviceWithStream[Consumer] { consumer =>
-    consumer
-      .plainStream(
-        Subscription.topics(config.kafka.physioTopic),
-        Serde.byteArray,
-        Serde.byteArray
-      )
-      .mapChunksZIO { chunk =>
-        ZIO.foreach(chunk) { record =>
-          ZIO.attempt {
-            val t1Ms = record.record.timestamp()
-            val tSrcMs = java.lang.System.currentTimeMillis()
-            val proto = PhysioTelemetry.parseFrom(record.record.value())
-            val event = PhysioEvent(
-              athleteId = proto.athleteId,
-              ts = proto.ts,
-              isRPeak = proto.isRPeak.getOrElse(false),
-              chestEcg = proto.chestEcg.getOrElse(0.0),
-              wristPpg = proto.wristPpg.getOrElse(0.0),
-              lowNoiseAccelX = proto.lowNoiseAccelX.getOrElse(0.0),
-              lowNoiseAccelY  = proto.lowNoiseAccelY.getOrElse(0.0),
-              lowNoiseAccelZ  = proto.lowNoiseAccelZ.getOrElse(0.0),
-              wideRangeAccelX = proto.wideRangeAccelX.getOrElse(0.0),
-              wideRangeAccelY = proto.wideRangeAccelY.getOrElse(0.0),
-              wideRangeAccelZ = proto.wideRangeAccelZ.getOrElse(0.0),
-              gyroX           = proto.gyroX.getOrElse(0.0),
-              gyroY           = proto.gyroY.getOrElse(0.0),
-              gyroZ           = proto.gyroZ.getOrElse(0.0)
-            )
-            (StampedPhysioEvent(event, t1Ms, tSrcMs), record.offset)
-          }
-        }.map(Chunk.fromIterable)
-      }
-  }
+  def streamPhysio(
+    config: AppConfig
+  ): ZStream[Consumer, Throwable, (StampedPhysioEvent, Offset)] =
+    ZStream.serviceWithStream[Consumer] { consumer =>
+      consumer
+        .plainStream(
+          Subscription.topics(config.kafka.physioTopic),
+          Serde.byteArray,
+          Serde.byteArray
+        )
+        .mapChunksZIO { chunk =>
+          ZIO.foreach(chunk) { record =>
+            ZIO.attempt {
+              val t1Ms = record.record.timestamp()
+              val tSrcMs = java.lang.System.currentTimeMillis()
+              val proto = PhysioTelemetry.parseFrom(record.record.value())
+              val event = PhysioEvent(
+                athleteId       = proto.athleteId,
+                ts              = proto.ts,
+                isRPeak         = proto.isRPeak.getOrElse(false),
+                chestEcg        = proto.chestEcg.getOrElse(0.0),
+                wristPpg        = proto.wristPpg.getOrElse(0.0),
+                lowNoiseAccelX  = proto.lowNoiseAccelX.getOrElse(0.0),
+                lowNoiseAccelY  = proto.lowNoiseAccelY.getOrElse(0.0),
+                lowNoiseAccelZ  = proto.lowNoiseAccelZ.getOrElse(0.0),
+                wideRangeAccelX = proto.wideRangeAccelX.getOrElse(0.0),
+                wideRangeAccelY = proto.wideRangeAccelY.getOrElse(0.0),
+                wideRangeAccelZ = proto.wideRangeAccelZ.getOrElse(0.0),
+                gyroX           = proto.gyroX.getOrElse(0.0),
+                gyroY           = proto.gyroY.getOrElse(0.0),
+                gyroZ           = proto.gyroZ.getOrElse(0.0)
+              )
+              (StampedPhysioEvent(event, t1Ms, tSrcMs), record.offset)
+            }
+          }.map(Chunk.fromIterable)
+        }
+    }
