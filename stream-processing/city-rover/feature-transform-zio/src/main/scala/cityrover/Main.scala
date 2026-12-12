@@ -56,10 +56,6 @@ object Main extends ZIOAppDefault:
   // Metrics
   // ============================================================
 
-  /** Per-stream metric registrations. Two instances are built (one for
-    * the spatial stream, one for the physio stream), each tagged with a
-    * `stream` label so Prometheus can separate the two series.
-    */
   private final case class StreamMetrics(
     kafkaToZio: Histogram[Double],
     queue: Histogram[Double],
@@ -97,10 +93,6 @@ object Main extends ZIOAppDefault:
   // Input event ADT
   // ============================================================
 
-  /** A fired enriched event with the timing context of the input pair
-    * that triggered it. Used to record `emit_ms` / `latency_ms` per
-    * fired event, using that event's own timings.
-    */
   private final case class FiredWithTiming(
     event: EnrichedAthleteEvent,
     t1Ms: Long,
@@ -109,29 +101,27 @@ object Main extends ZIOAppDefault:
     tTransformDoneMs: Long
   )
 
-  /** The two streams merged into a single `InputEvent` stream.
-    *
-    * The spatial stream's events come through `SpatialInput`, the
-    * physio stream's through `PhysioInput`. Each carries its own timing
-    * context (t1Ms, tSrcMs) and its offset (for commit after produce).
-    *
-    * Spatial events are already epoch-ms. Physio events are passed
-    * through `PhysioAligner` before merging, so their `ts` is epoch-ms
-    * by the time they reach `mapAccum`.
-    */
   private sealed trait InputEvent
+
   private final case class SpatialInput(
     event: SpatialEvent,
     t1Ms: Long,
     tSrcMs: Long,
     offset: Offset
   ) extends InputEvent
+
   private final case class PhysioInput(
     event: PhysioEvent,
     t1Ms: Long,
     tSrcMs: Long,
     offset: Offset
   ) extends InputEvent
+
+  /** The key used for `groupByKey` and the per-athlete substreams. */
+  private def athleteIdOf(input: InputEvent): String =
+    input match
+      case SpatialInput(ev, _, _, _) => ev.athleteId
+      case PhysioInput(ev, _, _, _)  => ev.athleteId
 
   // ============================================================
   // Merged input stream
@@ -168,22 +158,32 @@ object Main extends ZIOAppDefault:
     spatial.merge(physio)
 
   // ============================================================
-  // Pipeline
+  // Per-athlete pipeline (fiber-per-key)
   // ============================================================
 
-  /** Select the per-stream metrics for an `InputEvent`. */
-  private def streamMetricsOf(metrics: Metrics, input: InputEvent): StreamMetrics =
-    input match
-      case _: SpatialInput => metrics.spatial
-      case _: PhysioInput  => metrics.physio
-
-  private def pipeline(
+  /** The per-athlete pipeline: consume one athlete's events, run the
+    * window state machine on that athlete's own `WindowState`, produce
+    * the fired enriched events to the enriched topic, and commit that
+    * athlete's offsets.
+    *
+    * Each athlete's substream runs on its own fiber (via `groupByKey` +
+    * `mapZIO`). The state is per-athlete — a snapshot of one athlete's
+    * state doesn't pause another athlete's fiber.
+    *
+    * The `Producer` is shared (it's a service, thread-safe). The
+    * `StreamMetrics` are shared (the histograms are global; the
+    * `stream` label distinguishes spatial/physio, not per-athlete).
+    * The offsets are per-athlete — each fiber commits its own stream's
+    * offsets after producing that athlete's fired events.
+    */
+  private def athletePipeline(
+    athleteId: String,
     config: AppConfig,
     metrics: Metrics,
-    spatialAligner: SpatialAligner,
-    physioAligner: PhysioAligner
-  ): ZStream[Consumer & Producer, Throwable, Nothing] =
-    mergedInput(config, spatialAligner, physioAligner)
+    substream: ZStream[Consumer, Throwable, InputEvent]
+  ): ZIO[Consumer & Producer, Throwable, Unit] =
+
+    substream
       .mapAccum(WindowState.empty) { (state, input) =>
         val tTransformStartMs = java.lang.System.currentTimeMillis()
 
@@ -224,11 +224,10 @@ object Main extends ZIOAppDefault:
         val pairs = chunk.toSeq
 
         val allOffsets = OffsetBatch(pairs.map(_._1))
-        val allFired   = pairs.flatMap(_._7)    // ← 7th element is firedWithTiming
+        val allFired   = pairs.flatMap(_._7)
 
         // queue_ms / transform_ms / kafka_to_zio_ms: one observation
-        // per consumed event, using that pair's timing and the
-        // per-stream metrics.
+        // per consumed event.
         val elementMetrics: ZIO[Any, Nothing, Unit] =
           ZIO.foreachDiscard(pairs) {
             case (_, t1Ms, tSrcMs, tStart, tDone, input, _) =>
@@ -242,15 +241,7 @@ object Main extends ZIOAppDefault:
               k2z *> q *> t
           }
 
-        // emit_ms / latency_ms: one observation per fired event, using
-        // the per-stream metrics of the input that fired it. We need
-        // to know which stream the firing pair came from — the
-        // `FiredWithTiming` doesn't carry it, so we look up the pair's
-        // input type. Simpler: record `emit`/`latency` on the
-        // `spatial` metrics for spatial-sourced fires and `physio`
-        // metrics for physio-sourced fires. Since a window fires when
-        // the *second* stream's event arrives (whichever side came
-        // second), the stream is determined by the pair that fired.
+        // emit_ms / latency_ms: one observation per fired event.
         val tSinkEnqueueMs = java.lang.System.currentTimeMillis()
         val firedMetrics: ZIO[Any, Nothing, Unit] =
           ZIO.foreachDiscard(pairs) { case (_, t1Ms, _, _, _, input, fired) =>
@@ -276,6 +267,28 @@ object Main extends ZIOAppDefault:
         produceEffect *>
         firedMetrics *>
         allOffsets.commit.as(Chunk.empty)
+      }
+      .runDrain
+
+  /** Select the per-stream metrics for an `InputEvent`. */
+  private def streamMetricsOf(metrics: Metrics, input: InputEvent): StreamMetrics =
+    input match
+      case _: SpatialInput => metrics.spatial
+      case _: PhysioInput  => metrics.physio
+
+  // ============================================================
+  // Pipeline (fiber-per-key)
+  // ============================================================
+
+  private def pipeline(
+    config: AppConfig,
+    metrics: Metrics,
+    spatialAligner: SpatialAligner,
+    physioAligner: PhysioAligner
+  ): ZStream[Consumer & Producer, Throwable, Nothing] =
+    mergedInput(config, spatialAligner, physioAligner)
+      .groupByKey(athleteIdOf) { case (athleteId, substream) =>
+        ZStream.fromZIO(athletePipeline(athleteId, config, metrics, substream))
       }
       .drain
 
@@ -309,13 +322,10 @@ object Main extends ZIOAppDefault:
       consumerSettings = KafkaConsumer.settings(config)
       producerSettings = KafkaProducer.settings(config)
 
-      // T0 Ref shared between the two aligners. The spatial stream's
-      // first event sets T0; the physio aligner blocks until it's set.
       t0Ref <- Ref.make(Option.empty[Long])
       spatialAligner = new SpatialAligner(t0Ref)
       physioAligner  = new PhysioAligner(t0Ref, config.alignment.sessionOffsets)
 
-      // HTTP server for /metrics on the configured port (9084).
       serverConfig = ZLayer.succeed(
         Server.Config.default.port(config.metrics.httpPort)
       )

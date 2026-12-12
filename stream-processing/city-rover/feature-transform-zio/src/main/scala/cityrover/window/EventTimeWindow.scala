@@ -273,7 +273,7 @@ object EventTimeWindow:
       val candidateKeys: Set[(String, Long)] =
         spatialAccs.keysIterator.filter(_._1 == athleteId).toSet ++
           physioAccs.keysIterator.filter(_._1 == athleteId).toSet ++
-          joinBuffer.keysIterator.filter(_._1 == athleteId).toSet
+            joinBuffer.keysIterator.filter(_._1 == athleteId).toSet
 
       candidateKeys.foreach { key =>
         val windowEnd = key._2
@@ -287,7 +287,7 @@ object EventTimeWindow:
               val lastSpatialEvent = sAcc.lastEvent.get   // safe: guarded by isDefined
               val envelope = envelopeFor(lastSpatialEvent, windowEnd)
               val spatial = WindowAggregator.resultSpatial(sAcc, windowEnd)
-              val physio   = WindowAggregator.resultPhysio(pAcc, windowEnd)
+              val physio  = WindowAggregator.resultPhysio(pAcc, windowEnd)
 
               fired += EnrichedAthleteEvent(
                 envelope = envelope,
