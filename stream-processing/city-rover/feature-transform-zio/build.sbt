@@ -37,6 +37,9 @@ lazy val root = (project in file("."))
       // Kafka integration
       "dev.zio" %% "zio-kafka" % "3.0.0",
 
+      // S3 / MinIO integration
+      "dev.zio" %% "zio-s3" % "0.4.5",
+
       // Configuration
       "dev.zio" %% "zio-config" % "4.0.0",
       "dev.zio" %% "zio-config-typesafe" % "4.0.0",
