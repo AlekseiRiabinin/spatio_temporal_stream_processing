@@ -286,19 +286,19 @@ object Main extends ZIOAppDefault:
     lastSnapshotAt: Ref[Long],
     eventCount: Ref[Long]
   ): ZIO[Producer, Throwable, Chunk[Nothing]] =
-    val pairs = chunk.toSeq
+    val steps = chunk.toSeq
 
-    val allOffsets = OffsetBatch(pairs.map(_.offset))
-    val allFired = pairs.flatMap(_.fired)
+    val allOffsets = OffsetBatch(steps.map(_.offset))
+    val allFired = steps.flatMap(_.fired)
 
     val stateAfterChunk =
-      pairs.lastOption.map(_.state).getOrElse(WindowState.empty)
+      steps.lastOption.map(_.state).getOrElse(WindowState.empty)
 
-    val elementMetrics = ZIO.foreachDiscard(pairs)(recordElementMetrics(metrics, _))
+    val elementMetrics = ZIO.foreachDiscard(steps)(recordElementMetrics(metrics, _))
     val tSinkEnqueueMs = java.lang.System.currentTimeMillis()
 
     val firedMetrics =
-      ZIO.foreachDiscard(pairs)(recordFiredMetrics(metrics, _, tSinkEnqueueMs))
+      ZIO.foreachDiscard(steps)(recordFiredMetrics(metrics, _, tSinkEnqueueMs))
 
     val firedEvents = Chunk.fromIterable(allFired.map(_.event))
 
@@ -307,10 +307,10 @@ object Main extends ZIOAppDefault:
       else KafkaProducer.produceChunk(config, firedEvents).unit
 
     val updateOffsets: ZIO[Any, Nothing, Unit] =
-      computeOffsets(pairs).flatMap(coordinator.updateOffsets(athleteId, _))
+      computeOffsets(steps).flatMap(coordinator.updateOffsets(athleteId, _))
 
     val snapshot = maybeSnapshot(
-      athleteId, stateAfterChunk, coordinator, lastSnapshotAt, eventCount, pairs.size
+      athleteId, stateAfterChunk, coordinator, lastSnapshotAt, eventCount, steps.size
     ).as(Chunk.empty)
 
     elementMetrics *>
@@ -350,16 +350,16 @@ object Main extends ZIOAppDefault:
 
   /** Compute the per-partition offsets for a chunk, per stream. */
   private def computeOffsets(
-    pairs: Seq[StepOutput]
+    steps: Seq[StepOutput]
   ): ZIO[Any, Nothing, CheckpointCoordinator.Offsets] =
     ZIO.succeed {
       val spatialOffsets =
-        pairs.collect {
+        steps.collect {
           case StepOutput(_, off, _, _, _, _, _: SpatialInput, _) =>
             off.partition.toString -> (off.offset + 1L)
         }.toMap
       val physioOffsets =
-        pairs.collect {
+        steps.collect {
           case StepOutput(_, off, _, _, _, _, _: PhysioInput, _) =>
             off.partition.toString -> (off.offset + 1L)
         }.toMap
@@ -398,11 +398,11 @@ object Main extends ZIOAppDefault:
     chunkSize: Int
   ): ZIO[Any, Throwable, Unit] =
     for
-      _    <- eventCount.update(_ + chunkSize)
-      now  <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
-      last <- lastSnapshotAt.get
+      _     <- eventCount.update(_ + chunkSize)
+      now   <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
+      last  <- lastSnapshotAt.get
       count <- eventCount.get
-      size <- WindowStateCodec.sizeOf(state)
+      size  <- WindowStateCodec.sizeOf(state)
       rate  = count.toDouble / math.max(1L, now - last) * 1000.0
       interval <- coordinator.nextInterval(athleteId, size, rate)
 
