@@ -2,7 +2,7 @@ package cityrover.checkpoint
 
 import zio._
 import zio.s3._
-import zio.stream.{ZPipeline, ZStream}
+import zio.stream.ZStream
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
 import software.amazon.awssdk.regions.Region
@@ -56,12 +56,19 @@ final case class LoadedCheckpoint(
 
 /** Snapshot storage on MinIO/S3.
   *
-  * Layout in the bucket:
+  * Two layouts:
   *
-  * {{{
-  * <prefix>/<checkpointId>/state.bin       — the Protobuf state bytes
-  * <prefix>/<checkpointId>/manifest.json   — the manifest (JSON)
-  * }}}
+  *   - **Whole-state** (`save` / `loadLatest`):
+  *     `<prefix>/<checkpointId>/{state.bin, manifest.json}`
+  *     One snapshot of the whole job's state. Used by the
+  *     whole-state coordinator and kept as the paper's baseline
+  *     ("whole-state snapshot pauses all fibers").
+  *
+  *   - **Per-athlete** (`saveForAthlete` / `loadLatestForAthlete`):
+  *     `<prefix>/<athleteId>/<checkpointId>/{state.bin, manifest.json}`
+  *     One snapshot per athlete, scoped to that athlete's sub-prefix.
+  *     A snapshot for athlete A never touches athlete B's state.
+  *     Used by the per-athlete coordinator (the paper's contribution).
   *
   * The manifest is JSON (human-readable for debugging), the state is
   * Protobuf (compact, fast). The manifest is small (~500 bytes), so its
@@ -79,11 +86,10 @@ final class CheckpointStore(
   prefix: String
 ):
 
-  /** Write a snapshot: state bytes first, then the manifest.
-    *
-    * Returns the manifest that was written (so the caller can log the
-    * checkpoint ID and size).
-    */
+  // ============================================================
+  // Whole-state snapshots (baseline)
+  // ============================================================
+
   def save(
     checkpointId: String,
     stateBytes: Array[Byte],
@@ -91,8 +97,58 @@ final class CheckpointStore(
     physioOffsets: Map[String, Long],
     jobVersion: String
   ): ZIO[Any, Throwable, CheckpointManifest] =
-    val stateKey = s"$prefix/$checkpointId/state.bin"
-    val manifestKey = s"$prefix/$checkpointId/manifest.json"
+    saveWithPrefix(
+      basePrefix     = prefix,
+      checkpointId   = checkpointId,
+      stateBytes     = stateBytes,
+      spatialOffsets = spatialOffsets,
+      physioOffsets  = physioOffsets,
+      jobVersion     = jobVersion
+    )
+
+  def loadLatest: ZIO[Any, Throwable, Option[LoadedCheckpoint]] =
+    loadLatestWithPrefix(prefix)
+
+  // ============================================================
+  // Per-athlete snapshots (the paper's contribution)
+  // ============================================================
+
+  def saveForAthlete(
+    athleteId: String,
+    checkpointId: String,
+    stateBytes: Array[Byte],
+    spatialOffsets: Map[String, Long],
+    physioOffsets: Map[String, Long],
+    jobVersion: String
+  ): ZIO[Any, Throwable, CheckpointManifest] =
+    saveWithPrefix(
+      basePrefix     = s"$prefix/$athleteId",
+      checkpointId   = checkpointId,
+      stateBytes     = stateBytes,
+      spatialOffsets = spatialOffsets,
+      physioOffsets  = physioOffsets,
+      jobVersion     = jobVersion
+    )
+
+  def loadLatestForAthlete(
+    athleteId: String
+  ): ZIO[Any, Throwable, Option[LoadedCheckpoint]] =
+    loadLatestWithPrefix(s"$prefix/$athleteId")
+
+  // ============================================================
+  // Shared implementation
+  // ============================================================
+
+  private def saveWithPrefix(
+    basePrefix: String,
+    checkpointId: String,
+    stateBytes: Array[Byte],
+    spatialOffsets: Map[String, Long],
+    physioOffsets: Map[String, Long],
+    jobVersion: String
+  ): ZIO[Any, Throwable, CheckpointManifest] =
+    val stateKey    = s"$basePrefix/$checkpointId/state.bin"
+    val manifestKey = s"$basePrefix/$checkpointId/manifest.json"
 
     val manifest = CheckpointManifest(
       checkpointId   = checkpointId,
@@ -104,7 +160,7 @@ final class CheckpointStore(
       jobVersion     = jobVersion
     )
 
-    val stateChunk = Chunk.fromArray(stateBytes)
+    val stateChunk    = Chunk.fromArray(stateBytes)
     val manifestBytes = renderManifest(manifest).getBytes(StandardCharsets.UTF_8)
     val manifestChunk = Chunk.fromArray(manifestBytes)
 
@@ -125,53 +181,39 @@ final class CheckpointStore(
       )
     yield manifest
 
-  /** Load the latest complete checkpoint, if any.
-    *
-    * Lists the manifests under the prefix, parses them, sorts by
-    * `createdAtMs` descending, and returns the first one whose state
-    * bytes are readable. Returns `None` if there are no manifests (a
-    * fresh job with no prior checkpoint).
-    */
-  def loadLatest: ZIO[Any, Throwable, Option[LoadedCheckpoint]] =
+  private def loadLatestWithPrefix(
+    basePrefix: String
+  ): ZIO[Any, Throwable, Option[LoadedCheckpoint]] =
     for
-      manifests <- listManifests
+      manifests <- listManifests(basePrefix)
       latest    <- ZIO.foreach(manifests.sortBy(-_.createdAtMs)) { m =>
                      loadState(m.stateKey).map(bytes => LoadedCheckpoint(m, bytes))
                    }.map(_.headOption)
     yield latest
 
-  // ============================================================
-  // Internals
-  // ============================================================
-
-  /** List all manifests under the prefix and parse them. */
-  private def listManifests: ZIO[Any, Throwable, List[CheckpointManifest]] =
-    s3.listAllObjects(bucket, ListObjectOptions.from(prefix, MaxKeys.Max))
+  private def listManifests(
+    basePrefix: String
+  ): ZIO[Any, Throwable, List[CheckpointManifest]] =
+    s3.listAllObjects(bucket, ListObjectOptions.from(basePrefix, MaxKeys.Max))
       .filter(_.key.endsWith("/manifest.json"))
       .mapZIO(obj => readObjectAsString(obj.key).map(parseManifest))
       .runCollect
       .map(_.toList)
 
-  /** Read an object as a UTF-8 string. */
   private def readObjectAsString(key: String): ZIO[Any, Throwable, String] =
     s3.getObject(bucket, key)
-      .via(ZPipeline.utf8Decode)
       .runCollect
-      .map(_.mkString)
+      .map(chunk => new String(chunk.toArray, StandardCharsets.UTF_8))
 
-  /** Read the state bytes for a given state key. */
   private def loadState(stateKey: String): ZIO[Any, Throwable, Array[Byte]] =
     s3.getObject(bucket, stateKey)
       .runCollect
       .map(_.toArray)
 
-  /** Render a manifest as JSON.
-    *
-    * Hand-written (not zio-schema) because the manifest is a flat
-    * structure and a full JSON codec would be overkill. The shape is
-    * fixed; a change to the manifest is a breaking change to the
-    * checkpoint format, which the `jobVersion` field guards against.
-    */
+  // ============================================================
+  // Manifest JSON (hand-written; the shape is fixed)
+  // ============================================================
+
   private def renderManifest(m: CheckpointManifest): String =
     val spatial = renderOffsets(m.spatialOffsets)
     val physio  = renderOffsets(m.physioOffsets)
@@ -188,17 +230,7 @@ final class CheckpointStore(
   private def renderOffsets(offsets: Map[String, Long]): String =
     offsets.map { case (k, v) => s""""$k":$v""" }.mkString("{", ",", "}")
 
-  /** Parse a manifest from JSON.
-    *
-    * Hand-written for the same reason as `renderManifest`. The parser
-    * is deliberately strict: a manifest that doesn't match the expected
-    * shape is a corrupted or foreign checkpoint, and recovery should
-    * skip it rather than guess.
-    */
   private def parseManifest(json: String): CheckpointManifest =
-    // A full JSON parser (e.g., zio-json) would be more robust, but the
-    // manifest shape is fixed and hand-written. If the manifest grows
-    // complex, switch to a zio-json codec.
     val checkpointId   = extractString(json, "checkpointId")
     val createdAtMs    = extractLong(json, "createdAtMs")
     val stateKey       = extractString(json, "stateKey")
@@ -235,16 +267,6 @@ final class CheckpointStore(
 
 object CheckpointStore:
 
-  /** Build a `CheckpointStore` layer from the config.
-    *
-    * The `zio-s3` layer is built with:
-    *   - the MinIO endpoint (the `live` layer's optional `URI` parameter)
-    *   - path-style access (MinIO requires it; AWS SDK v2's default is
-    *     virtual-hosted, which MinIO doesn't support)
-    *   - the MinIO credentials (access key / secret key)
-    *   - a region (MinIO ignores it, but the SDK requires a value;
-    *     `us-east-1` is the conventional placeholder)
-    */
   def layer(
     endpoint: URI,
     accessKey: String,

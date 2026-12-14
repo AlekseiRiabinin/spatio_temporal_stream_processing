@@ -109,6 +109,34 @@ final case class AlignmentConfig(
   sessionOffsets: Map[String, Long]
 )
 
+/** Checkpoint configuration.
+  *
+  * The transform job snapshots each athlete's `WindowState` to a
+  * MinIO/S3 bucket, per the per-fiber checkpointing design. The
+  * checkpoint coordinator uses these values to build the `CheckpointStore`
+  * and the `CheckpointPolicy`.
+  *
+  * @param interval    the fixed snapshot interval (the policy's
+  *                    baseline; the adaptive policy is a separate
+  *                    `CheckpointPolicy` implementation)
+  * @param endpoint    the MinIO/S3 endpoint URL (e.g. `http://minio:9002`)
+  * @param accessKey   the S3 access key (MinIO credential)
+  * @param secretKey   the S3 secret key (MinIO credential)
+  * @param bucket      the S3 bucket name
+  * @param prefix      the key prefix under the bucket (e.g. `transform`)
+  * @param jobVersion  the job's code hash / schema version; a checkpoint
+  *                    whose `jobVersion` doesn't match is rejected
+  */
+final case class CheckpointConfig(
+  interval: Duration,
+  endpoint: String,
+  accessKey: String,
+  secretKey: String,
+  bucket: String,
+  prefix: String,
+  jobVersion: String
+)
+
 final case class MetricsRegisterConfig(
   kafkaToZio: Boolean,
   queue: Boolean,
@@ -138,7 +166,8 @@ final case class AppAppConfig(
 final case class AppConfig(
   kafka: KafkaConfig,
   window: WindowConfig,
-  alignment: AlignmentConfig,   // ← new: per-athlete session offsets
+  alignment: AlignmentConfig,
+  checkpoint: CheckpointConfig, 
   metrics: MetricsConfig,
   app: AppAppConfig
 )
@@ -176,6 +205,7 @@ object ConfigLoader {
   val consumer: URIO[AppConfig, KafkaConsumerConfig] = ZIO.service[AppConfig].map(_.kafka.consumer)
   val window: URIO[AppConfig, WindowConfig]          = ZIO.service[AppConfig].map(_.window)
   val alignment: URIO[AppConfig, AlignmentConfig]    = ZIO.service[AppConfig].map(_.alignment)
+  val checkpoint: URIO[AppConfig, CheckpointConfig]  = ZIO.service[AppConfig].map(_.checkpoint)
   val metrics: URIO[AppConfig, MetricsConfig]        = ZIO.service[AppConfig].map(_.metrics)
   val app: URIO[AppConfig, AppAppConfig]             = ZIO.service[AppConfig].map(_.app)
 }

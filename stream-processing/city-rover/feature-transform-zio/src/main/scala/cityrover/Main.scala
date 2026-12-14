@@ -11,6 +11,12 @@ import zio.metrics.Metric.Histogram
 import zio.stream.ZStream
 
 import cityrover.alignment.{PhysioAligner, SpatialAligner}
+import cityrover.checkpoint.{
+  CheckpointCoordinator,
+  CheckpointPolicy,
+  CheckpointStore,
+  WindowStateCodec
+}
 import cityrover.kafka.{
   Consumer => KafkaConsumer,
   Producer => KafkaProducer,
@@ -26,7 +32,6 @@ import cityrover.model.{
 }
 import cityrover.util.{AppConfig, ConfigLoader}
 import cityrover.window.{EventTimeWindow, WindowState}
-
 
 object Main extends ZIOAppDefault:
 
@@ -137,10 +142,16 @@ object Main extends ZIOAppDefault:
       KafkaConsumer
         .streamSpatial(config)
         .mapChunksZIO { chunk =>
-          ZIO.foreach(chunk) { case (stamped: StampedSpatialEvent, offset) =>
-            spatialAligner.align(stamped.event).map { aligned =>
-              SpatialInput(aligned, stamped.t1Ms, stamped.tSrcMs, offset): InputEvent
-            }
+          ZIO.foreach(chunk) {
+            case (stamped: StampedSpatialEvent, offset) =>
+              spatialAligner.align(stamped.event).map { aligned =>
+                SpatialInput(
+                  aligned,
+                  stamped.t1Ms,
+                  stamped.tSrcMs,
+                  offset
+                ): InputEvent
+              }
           }.map(Chunk.fromIterable)
         }
 
@@ -148,10 +159,16 @@ object Main extends ZIOAppDefault:
       KafkaConsumer
         .streamPhysio(config)
         .mapChunksZIO { chunk =>
-          ZIO.foreach(chunk) { case (stamped: StampedPhysioEvent, offset) =>
-            physioAligner.align(stamped.event).map { aligned =>
-              PhysioInput(aligned, stamped.t1Ms, stamped.tSrcMs, offset): InputEvent
-            }
+          ZIO.foreach(chunk) {
+            case (stamped: StampedPhysioEvent, offset) =>
+              physioAligner.align(stamped.event).map { aligned =>
+                PhysioInput(
+                  aligned,
+                  stamped.t1Ms,
+                  stamped.tSrcMs,
+                  offset
+                ): InputEvent
+              }
           }.map(Chunk.fromIterable)
         }
 
@@ -180,98 +197,233 @@ object Main extends ZIOAppDefault:
     athleteId: String,
     config: AppConfig,
     metrics: Metrics,
+    coordinator: CheckpointCoordinator,
     substream: ZStream[Consumer, Throwable, InputEvent]
   ): ZIO[Consumer & Producer, Throwable, Unit] =
+    for
+      restored <- coordinator.restore(athleteId)
+      initialState   = restored.map(_._1).getOrElse(WindowState.empty)
+      initialOffsets = restored.map(_._2).getOrElse(CheckpointCoordinator.Offsets.empty)
 
-    substream
-      .mapAccum(WindowState.empty) { (state, input) =>
-        val tTransformStartMs = java.lang.System.currentTimeMillis()
+      _ <- logRestore(athleteId, restored, initialOffsets)
 
-        val (newState, fired) =
-          input match
-            case SpatialInput(event, _, _, _) =>
-              EventTimeWindow.stepSpatial(
-                state, event, config.window, tTransformStartMs, envelopeFor
-              )
-            case PhysioInput(event, _, _, _) =>
-              EventTimeWindow.stepPhysio(
-                state, event, config.window, tTransformStartMs, envelopeFor
-              )
+      lastSnapshotAt <- Ref.make(0L)
+      eventCount     <- Ref.make(0L)
 
-        val tTransformDoneMs = java.lang.System.currentTimeMillis()
+      _ <- substream
+             .mapAccum(initialState)((state, input) => stepAthlete(state, input, config))
+             .mapChunksZIO(chunk =>
+                processChunk(
+                  athleteId,
+                  chunk,
+                  config,
+                  metrics,
+                  coordinator,
+                  lastSnapshotAt,
+                  eventCount
+                )
+             )
+             .runDrain
+    yield ()
 
-        val (t1Ms, tSrcMs, offset) = input match
-          case SpatialInput(_, t1, tSrc, off) => (t1, tSrc, off)
-          case PhysioInput(_,  t1, tSrc, off) => (t1, tSrc, off)
+  /** The per-event step of `mapAccum`. Returns the new state and the
+    * per-event output (a named case class, not an 8-tuple).
+    */
+  private def stepAthlete(
+    state: WindowState,
+    input: InputEvent,
+    config: AppConfig
+  ): (WindowState, StepOutput) =
+    val tStart = java.lang.System.currentTimeMillis()
 
-        val firedWithTiming: Chunk[FiredWithTiming] =
-          fired.map(ev =>
-            FiredWithTiming(
-              event             = ev,
-              t1Ms              = t1Ms,
-              tSrcMs            = tSrcMs,
-              tTransformStartMs = tTransformStartMs,
-              tTransformDoneMs  = tTransformDoneMs
-            )
+    val (newState, fired) =
+      input match
+        case SpatialInput(event, _, _, _) =>
+          EventTimeWindow.stepSpatial(state, event, config.window, tStart, envelopeFor)
+        case PhysioInput(event, _, _, _) =>
+          EventTimeWindow.stepPhysio(state, event, config.window, tStart, envelopeFor)
+
+    val tDone = java.lang.System.currentTimeMillis()
+
+    val (t1Ms, tSrcMs, offset) =
+      input match
+        case SpatialInput(_, t1, tSrc, off) => (t1, tSrc, off)
+        case PhysioInput(_, t1, tSrc, off)  => (t1, tSrc, off)
+
+    val firedWithTiming =
+      fired.map(ev => FiredWithTiming(ev, t1Ms, tSrcMs, tStart, tDone))
+
+    (
+      newState,
+      StepOutput(newState, offset, t1Ms, tSrcMs, tStart, tDone, input, firedWithTiming)
+    )
+
+  /** The per-event output of `mapAccum` — named fields instead of an
+    * 8-tuple. Makes `processChunk` readable and Metals can resolve the
+    * field types directly.
+    */
+  private final case class StepOutput(
+    state: WindowState,
+    offset: Offset,
+    t1Ms: Long,
+    tSrcMs: Long,
+    tStart: Long,
+    tDone: Long,
+    input: InputEvent,
+    fired: Chunk[FiredWithTiming]
+  )
+
+  /** The `mapChunksZIO` body, extracted to a named function. Flat body:
+    * a few `val`s, then one `*>` chain. No nested `{}` blocks inside
+    * the stream operator.
+    */
+  private def processChunk(
+    athleteId: String,
+    chunk: Chunk[StepOutput],
+    config: AppConfig,
+    metrics: Metrics,
+    coordinator: CheckpointCoordinator,
+    lastSnapshotAt: Ref[Long],
+    eventCount: Ref[Long]
+  ): ZIO[Producer, Throwable, Chunk[Nothing]] =
+    val pairs = chunk.toSeq
+
+    val allOffsets = OffsetBatch(pairs.map(_.offset))
+    val allFired = pairs.flatMap(_.fired)
+
+    val stateAfterChunk =
+      pairs.lastOption.map(_.state).getOrElse(WindowState.empty)
+
+    val elementMetrics = ZIO.foreachDiscard(pairs)(recordElementMetrics(metrics, _))
+    val tSinkEnqueueMs = java.lang.System.currentTimeMillis()
+
+    val firedMetrics =
+      ZIO.foreachDiscard(pairs)(recordFiredMetrics(metrics, _, tSinkEnqueueMs))
+
+    val firedEvents = Chunk.fromIterable(allFired.map(_.event))
+
+    val produceEffect: ZIO[Producer, Throwable, Unit] =
+      if firedEvents.isEmpty then ZIO.unit
+      else KafkaProducer.produceChunk(config, firedEvents).unit
+
+    val updateOffsets: ZIO[Any, Nothing, Unit] =
+      computeOffsets(pairs).flatMap(coordinator.updateOffsets(athleteId, _))
+
+    val snapshot = maybeSnapshot(
+      athleteId, stateAfterChunk, coordinator, lastSnapshotAt, eventCount, pairs.size
+    ).as(Chunk.empty)
+
+    elementMetrics *>
+    produceEffect *>
+    firedMetrics *>
+    allOffsets.commit *>
+    updateOffsets *>
+    snapshot
+
+  /** Record queue / transform / kafka-to-zio metrics for one step. */
+  private def recordElementMetrics(
+    metrics: Metrics,
+    step: StepOutput
+  ): ZIO[Any, Nothing, Unit] =
+    val sm = streamMetricsOf(metrics, step.input)
+    val k2z =
+      if step.t1Ms >= 0L then sm.kafkaToZio.update((step.tSrcMs - step.t1Ms).toDouble)
+      else ZIO.unit
+    val q = sm.queue.update((step.tStart - step.tSrcMs).toDouble)
+    val t = sm.transform.update((step.tDone - step.tStart).toDouble)
+    k2z *> q *> t
+
+  /** Record emit / latency metrics for the fired events of one step. */
+  private def recordFiredMetrics(
+    metrics: Metrics,
+    step: StepOutput,
+    tSinkEnqueueMs: Long
+  ): ZIO[Any, Nothing, Unit] =
+    val sm = streamMetricsOf(metrics, step.input)
+    ZIO.foreachDiscard(step.fired) { f =>
+      val e = sm.emit.update((tSinkEnqueueMs - f.tTransformDoneMs).toDouble)
+      val l =
+        if f.t1Ms >= 0L then sm.latency.update((tSinkEnqueueMs - f.t1Ms).toDouble)
+        else ZIO.unit
+      e *> l
+    }
+
+  /** Compute the per-partition offsets for a chunk, per stream. */
+  private def computeOffsets(
+    pairs: Seq[StepOutput]
+  ): ZIO[Any, Nothing, CheckpointCoordinator.Offsets] =
+    ZIO.succeed {
+      val spatialOffsets =
+        pairs.collect {
+          case StepOutput(_, off, _, _, _, _, _: SpatialInput, _) =>
+            off.partition.toString -> (off.offset + 1L)
+        }.toMap
+      val physioOffsets =
+        pairs.collect {
+          case StepOutput(_, off, _, _, _, _, _: PhysioInput, _) =>
+            off.partition.toString -> (off.offset + 1L)
+        }.toMap
+      CheckpointCoordinator.Offsets(spatialOffsets, physioOffsets)
+    }
+
+  /** Log the restore status for one athlete. */
+  private def logRestore(
+    athleteId: String,
+    restored: Option[(WindowState, CheckpointCoordinator.Offsets)],
+    initialOffsets: CheckpointCoordinator.Offsets
+  ): ZIO[Any, Nothing, Unit] =
+    ZIO.logInfo(
+      s"Athlete $athleteId: " +
+        (if restored.isDefined then
+           s"restored from checkpoint (" +
+             s"${initialOffsets.spatial.size} spatial, " +
+             s"${initialOffsets.physio.size} physio)"
+         else "starting fresh")
+    )
+
+  /** Snapshot if the policy says it's due for this athlete.
+    *
+    * Called after each chunk's produce+commit. The `state` is the
+    * athlete's `WindowState` after the chunk — `processChunk` extracts
+    * it from the last `StepOutput.state` in the chunk. The state size
+    * and event rate are passed to the policy; the fixed policy ignores
+    * them, the adaptive policy uses them.
+    */
+  private def maybeSnapshot(
+    athleteId: String,
+    state: WindowState,
+    coordinator: CheckpointCoordinator,
+    lastSnapshotAt: Ref[Long],
+    eventCount: Ref[Long],
+    chunkSize: Int
+  ): ZIO[Any, Throwable, Unit] =
+    for
+      _    <- eventCount.update(_ + chunkSize)
+      now  <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
+      last <- lastSnapshotAt.get
+      count <- eventCount.get
+      size <- WindowStateCodec.sizeOf(state)
+      rate  = count.toDouble / math.max(1L, now - last) * 1000.0
+      interval <- coordinator.nextInterval(athleteId, size, rate)
+
+      _ <- ZIO.when((now - last) >= interval.toMillis) {
+        for
+          offsets <- coordinator.currentOffsets(athleteId)
+          _       <- coordinator.snapshot(athleteId, state, offsets)
+          _       <- lastSnapshotAt.set(now)
+          _       <- eventCount.set(0L)
+          _       <- ZIO.logInfo(
+            s"Athlete $athleteId: snapshot taken " +
+              s"(state=$size bytes, rate=$rate ev/s)"
           )
-
-        (
-          newState,
-          (offset, t1Ms, tSrcMs, tTransformStartMs, tTransformDoneMs, input, firedWithTiming)
-        )
+        yield ()
       }
-      .mapChunksZIO { chunk =>
-        val pairs = chunk.toSeq
+    yield ()
 
-        val allOffsets = OffsetBatch(pairs.map(_._1))
-        val allFired   = pairs.flatMap(_._7)
-
-        // queue_ms / transform_ms / kafka_to_zio_ms: one observation
-        // per consumed event.
-        val elementMetrics: ZIO[Any, Nothing, Unit] =
-          ZIO.foreachDiscard(pairs) {
-            case (_, t1Ms, tSrcMs, tStart, tDone, input, _) =>
-              val sm = streamMetricsOf(metrics, input)
-              val k2z =
-                if t1Ms >= 0L then
-                  sm.kafkaToZio.update((tSrcMs - t1Ms).toDouble)
-                else ZIO.unit
-              val q = sm.queue.update((tStart - tSrcMs).toDouble)
-              val t = sm.transform.update((tDone - tStart).toDouble)
-              k2z *> q *> t
-          }
-
-        // emit_ms / latency_ms: one observation per fired event.
-        val tSinkEnqueueMs = java.lang.System.currentTimeMillis()
-        val firedMetrics: ZIO[Any, Nothing, Unit] =
-          ZIO.foreachDiscard(pairs) { case (_, t1Ms, _, _, _, input, fired) =>
-            val sm = streamMetricsOf(metrics, input)
-            ZIO.foreachDiscard(fired) { f =>
-              val e = sm.emit.update((tSinkEnqueueMs - f.tTransformDoneMs).toDouble)
-              val l =
-                if f.t1Ms >= 0L then
-                  sm.latency.update((tSinkEnqueueMs - f.t1Ms).toDouble)
-                else ZIO.unit
-              e *> l
-            }
-          }
-
-        val firedEvents: Chunk[EnrichedAthleteEvent] =
-          Chunk.fromIterable(allFired.map(_.event))
-
-        val produceEffect: ZIO[Producer, Throwable, Unit] =
-          if firedEvents.isEmpty then ZIO.unit
-          else KafkaProducer.produceChunk(config, firedEvents).unit
-
-        elementMetrics *>
-        produceEffect *>
-        firedMetrics *>
-        allOffsets.commit.as(Chunk.empty)
-      }
-      .runDrain
-
-  /** Select the per-stream metrics for an `InputEvent`. */
-  private def streamMetricsOf(metrics: Metrics, input: InputEvent): StreamMetrics =
+  private def streamMetricsOf(
+    metrics: Metrics,
+    input: InputEvent
+  ): StreamMetrics =
     input match
       case _: SpatialInput => metrics.spatial
       case _: PhysioInput  => metrics.physio
@@ -283,12 +435,21 @@ object Main extends ZIOAppDefault:
   private def pipeline(
     config: AppConfig,
     metrics: Metrics,
+    coordinator: CheckpointCoordinator,
     spatialAligner: SpatialAligner,
     physioAligner: PhysioAligner
   ): ZStream[Consumer & Producer, Throwable, Nothing] =
     mergedInput(config, spatialAligner, physioAligner)
       .groupByKey(athleteIdOf) { case (athleteId, substream) =>
-        ZStream.fromZIO(athletePipeline(athleteId, config, metrics, substream))
+        ZStream.fromZIO(
+          athletePipeline(
+            athleteId,
+            config,
+            metrics,
+            coordinator,
+            substream
+          )
+        )
       }
       .drain
 
@@ -300,7 +461,9 @@ object Main extends ZIOAppDefault:
     Routes(
       Method.GET / "metrics" ->
         handler(
-          ZIO.serviceWithZIO[PrometheusPublisher](_.get.map(Response.text))
+          ZIO.serviceWithZIO[PrometheusPublisher](
+            _.get.map(Response.text)
+          )
         )
     )
 
@@ -311,13 +474,15 @@ object Main extends ZIOAppDefault:
   override def run: ZIO[ZIOAppArgs & Scope, Any, Any] =
     (for
       config <- ZIO.service[AppConfig]
+
       _ <- ZIO.logInfo(
         s"Starting feature-transform-zio: " +
-        s"spatial=${config.kafka.spatialTopic}, " +
-        s"physio=${config.kafka.physioTopic}, " +
-        s"enriched=${config.kafka.enrichedTopic}, " +
-        s"metricsPort=${config.metrics.httpPort}"
+          s"spatial=${config.kafka.spatialTopic}, " +
+          s"physio=${config.kafka.physioTopic}, " +
+          s"enriched=${config.kafka.enrichedTopic}, " +
+          s"metricsPort=${config.metrics.httpPort}"
       )
+
       metrics          = buildMetrics(config)
       consumerSettings = KafkaConsumer.settings(config)
       producerSettings = KafkaProducer.settings(config)
@@ -325,6 +490,24 @@ object Main extends ZIOAppDefault:
       t0Ref <- Ref.make(Option.empty[Long])
       spatialAligner = new SpatialAligner(t0Ref)
       physioAligner  = new PhysioAligner(t0Ref, config.alignment.sessionOffsets)
+
+      checkpointPolicy = CheckpointPolicy.fixed(config.checkpoint.interval)
+
+      checkpointStoreLayer = CheckpointStore.layer(
+        endpoint  = java.net.URI.create(config.checkpoint.endpoint),
+        accessKey = config.checkpoint.accessKey,
+        secretKey = config.checkpoint.secretKey,
+        bucket    = config.checkpoint.bucket,
+        prefix    = config.checkpoint.prefix
+      )
+
+      store <- ZIO.service[CheckpointStore].provideLayer(checkpointStoreLayer)
+
+      (coordinator, _offsetsRef) <- CheckpointCoordinator.make(
+        store,
+        checkpointPolicy,
+        config.checkpoint.jobVersion
+      )
 
       serverConfig = ZLayer.succeed(
         Server.Config.default.port(config.metrics.httpPort)
@@ -341,11 +524,19 @@ object Main extends ZIOAppDefault:
         )
         .fork
 
-      _ <- pipeline(config, metrics, spatialAligner, physioAligner).runDrain
-            .provideSomeLayer(
-              ZLayer.scoped(Consumer.make(consumerSettings)) ++
-              ZLayer.scoped(Producer.make(producerSettings))
-            )
+      pipelineStream: ZStream[Consumer & Producer, Throwable, Nothing] =
+        pipeline(
+          config,
+          metrics,
+          coordinator,
+          spatialAligner,
+          physioAligner
+        )
+
+      _ <- pipelineStream.runDrain.provideSomeLayer(
+        ZLayer.scoped(Consumer.make(consumerSettings)) ++
+          ZLayer.scoped(Producer.make(producerSettings))
+      )
 
       _ <- serverFiber.interrupt
     yield ()).provide(ConfigLoader.live)
