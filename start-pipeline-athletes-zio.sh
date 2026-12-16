@@ -6,13 +6,21 @@ COMPOSE_FILE="docker/docker-compose.city-rover.yml"
 NETWORK="city-rover-net"
 CONNECT_URL="http://localhost:8083"
 
-# Existing connector: rover-simulator JSON -> Protobuf
+# Existing connector: rover-simulator JSON -> Protobuf (spatial)
 CITYROVER_CONNECTOR_NAME="json-to-protobuf-telemetry"
 CITYROVER_CONNECTOR_CONFIG="json-to-protobuf-telemetry.json"
 
-# New connector: Wrist PPG (Postgres) -> JSON
+# New connector: Wrist PPG (Postgres) -> JSON (JDBC Source)
 PHYSIO_CONNECTOR_NAME="athlete-physio-source"
 PHYSIO_CONNECTOR_CONFIG="athlete-physio-source.json"
+
+# New connector: Wrist PPG JSON -> Protobuf (sink, our plugin)
+PHYSIO_PROTOBUF_CONNECTOR_NAME="physio-json-to-protobuf"
+PHYSIO_PROTOBUF_CONNECTOR_CONFIG="physio-json-to-protobuf.json"
+
+# Topics
+PHYSIO_RAW_TOPIC="athlete-physio-raw-athlete_telemetry"
+PHYSIO_PROTOBUF_TOPIC="physio-telemetry-protobuf"
 
 echo "=== Starting CityRover ZIO pipeline with athlete physiology (full sequence) ==="
 echo ""
@@ -151,12 +159,11 @@ echo "1. Starting infrastructure (start-system-city-rover-zio.sh)..."
 ./start-system-city-rover-zio.sh
 
 # ============================================================
-# 2. Verify JDBC plugin discovery (the only plugin check the
-#    infrastructure script does not perform) and deploy connectors
+# 2. Verify plugin discovery and deploy connectors
 # ============================================================
 
 echo ""
-echo "2. Verifying JDBC Source Connector plugin discovery..."
+echo "2. Verifying JDBC Source Connector and Physio plugin discovery..."
 
 wait_for_http "$CONNECT_URL/connectors" "Kafka Connect REST API" 60 2
 
@@ -166,8 +173,22 @@ if echo "$PLUGINS" | grep -q "io.confluent.connect.jdbc.JdbcSourceConnector"; th
     echo "  io.confluent.connect.jdbc.JdbcSourceConnector: found"
 else
     echo "ERROR: JDBC Source Connector not found in Kafka Connect."
-    echo "  Check that kafka-connect-jdbc-10.9.6.jar is inside"
-    echo "  connect-plugins/kafka-connect-jdbc/ and that kafka-connect was restarted."
+    echo "  Check that kafka-connect-jdbc-10.9.6.jar (and postgresql-42.7.x.jar)"
+    echo "  are inside connect-plugins/kafka-connect-jdbc/ and that kafka-connect"
+    echo "  was restarted."
+    echo ""
+    echo "  Available plugins:"
+    echo "$PLUGINS" | sed 's/^/    /'
+    exit 1
+fi
+
+if echo "$PLUGINS" | grep -q "cityrover.connect.PhysioJsonToProtobufConnector"; then
+    echo "  cityrover.connect.PhysioJsonToProtobufConnector: found"
+else
+    echo "ERROR: Physio JSON->Protobuf Sink Connector not found in Kafka Connect."
+    echo "  Check that physio-json-protobuf-connect-assembly-0.1.0.jar is inside"
+    echo "  connect-plugins/physio-json-protobuf/ and that kafka-connect was"
+    echo "  restarted. (sbt assembly -> copy JAR -> restart kafka-connect.)"
     echo ""
     echo "  Available plugins:"
     echo "$PLUGINS" | sed 's/^/    /'
@@ -179,6 +200,7 @@ echo "2b. Deploying Kafka Connect connectors..."
 
 deploy_connector "$CITYROVER_CONNECTOR_NAME" "$CITYROVER_CONNECTOR_CONFIG"
 deploy_connector "$PHYSIO_CONNECTOR_NAME" "$PHYSIO_CONNECTOR_CONFIG"
+deploy_connector "$PHYSIO_PROTOBUF_CONNECTOR_NAME" "$PHYSIO_PROTOBUF_CONNECTOR_CONFIG"
 
 # ============================================================
 # 3. Start the rover simulator (spatial data generator)
@@ -192,7 +214,7 @@ echo "3. Starting rover-simulator..."
 # 4. Start the ZIO pipeline (transform + writer)
 #    feature-transform-zio will consume BOTH:
 #      - rover-telemetry-protobuf    (Protobuf, spatial)
-#      - athlete-physio-raw-...      (JSON, physiological)
+#      - physio-telemetry-protobuf   (Protobuf, physiological)
 #    and perform the stream-stream join downstream.
 # ============================================================
 
@@ -234,17 +256,16 @@ fi
 
 # ============================================================
 # Verification: check that physiological JSON messages flow
+# (JDBC Source Connector -> athlete-physio-raw-athlete_telemetry)
 # ============================================================
 
 echo ""
 echo "Checking that physiological JSON messages are flowing into Kafka..."
 
-PHYSIO_TOPIC="athlete-physio-raw-public.athlete_telemetry"
-
 PHYSIO_COUNT=$(docker exec -i kafka-1 \
     /opt/kafka/bin/kafka-console-consumer.sh \
     --bootstrap-server kafka-1:19092 \
-    --topic "$PHYSIO_TOPIC" \
+    --topic "$PHYSIO_RAW_TOPIC" \
     --partition 0 \
     --offset 0 \
     --max-messages 1 \
@@ -252,9 +273,9 @@ PHYSIO_COUNT=$(docker exec -i kafka-1 \
     2>/dev/null | wc -l || true)
 
 if [ "$PHYSIO_COUNT" -gt 0 ]; then
-    echo "Physiological JSON messages detected in $PHYSIO_TOPIC (partition 0)."
+    echo "Physiological JSON messages detected in $PHYSIO_RAW_TOPIC (partition 0)."
 else
-    echo "WARNING: No physiological messages detected yet."
+    echo "WARNING: No physiological JSON messages detected yet."
     echo "  If athlete_telemetry is already populated, the JDBC Source Connector"
     echo "  in incrementing mode only picks up rows inserted AFTER the connector"
     echo "  started. To confirm the connector sees the table, check its status:"
@@ -262,6 +283,34 @@ else
     echo "  If the trace is null, the connector is healthy but idle; insert a new"
     echo "  batch of rows to trigger the cursor, or restart the connector to"
     echo "  replay existing rows."
+fi
+
+# ============================================================
+# Verification: check that physiological PROTOBUF messages flow
+# (Physio sink connector -> physio-telemetry-protobuf)
+# ============================================================
+
+echo ""
+echo "Checking that physiological PROTOBUF messages are flowing into Kafka..."
+
+PHYSIO_PROTO_COUNT=$(docker exec -i kafka-1 \
+    /opt/kafka/bin/kafka-console-consumer.sh \
+    --bootstrap-server kafka-1:19092 \
+    --topic "$PHYSIO_PROTOBUF_TOPIC" \
+    --partition 0 \
+    --offset 0 \
+    --max-messages 1 \
+    --timeout-ms 5000 \
+    2>/dev/null | wc -l || true)
+
+if [ "$PHYSIO_PROTO_COUNT" -gt 0 ]; then
+    echo "Physiological protobuf messages detected in $PHYSIO_PROTOBUF_TOPIC (partition 0)."
+else
+    echo "WARNING: No physiological protobuf messages detected yet."
+    echo "  The physio sink connector depends on $PHYSIO_RAW_TOPIC being populated."
+    echo "  If the raw topic is empty, the sink has nothing to convert yet."
+    echo "  Check the sink status:"
+    echo "    curl -s $CONNECT_URL/connectors/$PHYSIO_PROTOBUF_CONNECTOR_NAME/status | jq"
 fi
 
 # ============================================================
@@ -285,16 +334,19 @@ echo "  - feature-transform-zio          : http://localhost:9084/metrics"
 echo "  - feature-writer-zio             : http://localhost:9085/metrics"
 echo ""
 echo "Kafka Connect connectors:"
-echo "  Spatial   : $CITYROVER_CONNECTOR_NAME (RUNNING)"
-echo "    status  : $CONNECT_URL/connectors/$CITYROVER_CONNECTOR_NAME/status"
-echo "  Physio    : $PHYSIO_CONNECTOR_NAME (RUNNING)"
-echo "    status  : $CONNECT_URL/connectors/$PHYSIO_CONNECTOR_NAME/status"
+echo "  Spatial (JSON->Proto) : $CITYROVER_CONNECTOR_NAME (RUNNING)"
+echo "    status              : $CONNECT_URL/connectors/$CITYROVER_CONNECTOR_NAME/status"
+echo "  Physio  (PG->JSON)    : $PHYSIO_CONNECTOR_NAME (RUNNING)"
+echo "    status              : $CONNECT_URL/connectors/$PHYSIO_CONNECTOR_NAME/status"
+echo "  Physio  (JSON->Proto) : $PHYSIO_PROTOBUF_CONNECTOR_NAME (RUNNING)"
+echo "    status              : $CONNECT_URL/connectors/$PHYSIO_PROTOBUF_CONNECTOR_NAME/status"
 echo ""
 echo "Kafka topics:"
-echo "  Spatial (JSON)     : rover-telemetry-raw"
-echo "  Spatial (Protobuf) : rover-telemetry-protobuf"
-echo "  Physio  (JSON)     : $PHYSIO_TOPIC"
-echo "  Enriched (Protobuf): rover-telemetry-enriched"
+echo "  Spatial (JSON)      : rover-telemetry-raw"
+echo "  Spatial (Protobuf)  : rover-telemetry-protobuf"
+echo "  Physio  (JSON)      : $PHYSIO_RAW_TOPIC"
+echo "  Physio  (Protobuf)  : $PHYSIO_PROTOBUF_TOPIC"
+echo "  Enriched (Protobuf) : athlete-telemetry-enriched"
 echo ""
 echo "Verify the pipeline:"
 echo "  Cassandra:"

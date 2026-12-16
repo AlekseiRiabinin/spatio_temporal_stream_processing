@@ -109,33 +109,67 @@ final case class AlignmentConfig(
   sessionOffsets: Map[String, Long]
 )
 
-/** Checkpoint configuration.
+/** Checkpoint configuration — MinIO/S3 settings for the per-athlete
+  * snapshot store.
   *
   * The transform job snapshots each athlete's `WindowState` to a
   * MinIO/S3 bucket, per the per-fiber checkpointing design. The
-  * checkpoint coordinator uses these values to build the `CheckpointStore`
-  * and the `CheckpointPolicy`.
+  * `CheckpointStore.layer` uses `endpoint`, `accessKey`, `secretKey`,
+  * `region`, `bucket`, `prefix`; the `CheckpointCoordinator` uses
+  * `interval` (via the `CheckpointPolicy`) and `jobVersion`.
   *
-  * @param interval    the fixed snapshot interval (the policy's
+  * **MinIO specifics** (from `docker-compose.city-rover.yml`):
+  *   - `endpoint`: `http://minio:9002` (the S3 API port inside the
+  *     `city-rover-net` network; from the host it's `localhost:9002`).
+  *   - `accessKey` / `secretKey`: `minioadmin` / `minioadmin` (the
+  *     MinIO root credentials — MinIO's `MINIO_ROOT_USER` /
+  *     `MINIO_ROOT_PASSWORD` double as the S3 credentials).
+  *   - `region`: MinIO ignores the region, but the AWS SDK requires
+  *     one. `us-east-1` is the conventional placeholder.
+  *   - `bucket`: `cityrover-checkpoints` — must be created by
+  *     `minio-setup` (the compose's `mc mb` line). `putObject` doesn't
+  *     auto-create the bucket.
+  *   - `prefix`: `transform` — the transform job's snapshots live under
+  *     `cityrover-checkpoints/transform/`. A writer job, if it ever
+  *     checkpoints, would use a different prefix (e.g. `writer`) to
+  *     avoid collisions.
+  *
+  * **`intervalMs`** is a `Long` (milliseconds) rather than a
+  * `zio.Duration`. The compose passes it as an env var
+  * (`CHECKPOINT_INTERVAL_MS: 30000`); `Long` is unambiguous, while
+  * `Duration`'s HOCON reader may not parse the env-var string
+  * reliably. The `CheckpointConfig.interval` accessor converts to
+  * `Duration` for the `CheckpointPolicy`.
+  *
+  * **`jobVersion`** is the code hash / schema version. A checkpoint
+  * whose `jobVersion` doesn't match the running job is rejected —
+  * the state may be from an incompatible schema. Bump it when the
+  * `WindowState` shape changes.
+  *
+  * @param intervalMs  fixed snapshot interval in ms (the policy's
   *                    baseline; the adaptive policy is a separate
   *                    `CheckpointPolicy` implementation)
   * @param endpoint    the MinIO/S3 endpoint URL (e.g. `http://minio:9002`)
   * @param accessKey   the S3 access key (MinIO credential)
   * @param secretKey   the S3 secret key (MinIO credential)
-  * @param bucket      the S3 bucket name
+  * @param region      the AWS region (MinIO ignores it; `us-east-1` is
+  *                    the conventional placeholder)
+  * @param bucket      the S3 bucket name (must exist)
   * @param prefix      the key prefix under the bucket (e.g. `transform`)
-  * @param jobVersion  the job's code hash / schema version; a checkpoint
-  *                    whose `jobVersion` doesn't match is rejected
+  * @param jobVersion  the job's code hash / schema version
   */
 final case class CheckpointConfig(
-  interval: Duration,
+  intervalMs: Long,
   endpoint: String,
   accessKey: String,
   secretKey: String,
+  region: String,
   bucket: String,
   prefix: String,
   jobVersion: String
-)
+) {
+  def interval: Duration = intervalMs.millis
+}
 
 final case class MetricsRegisterConfig(
   kafkaToZio: Boolean,

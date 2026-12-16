@@ -8,10 +8,12 @@
     "connection.password": "cre_password",
     "mode": "incrementing",
     "incrementing.column.name": "id",
-    "table.whitelist": "public.athlete_telemetry",
+    "table.whitelist": "athlete_telemetry",
     "topic.prefix": "athlete-physio-raw-",
-    "poll.interval.ms": "1000",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "key.converter.schemas.enable": false,
     "value.converter": "org.apache.kafka.connect.json.JsonConverter",
-    "value.converter.schemas.enable": "false"
+    "value.converter.schemas.enable": false,
+    "poll.interval.ms": "1000"
   }
 }

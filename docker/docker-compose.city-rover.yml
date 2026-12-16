@@ -134,9 +134,10 @@ services:
           sleep 2
         done
         echo "MinIO is ready."
+        mc mb --ignore-existing local/cityrover-checkpoints
         mc mb --ignore-existing local/cityrover-iceberg
         mc mb --ignore-existing local/spark-data
-        mc mb --ignore-existing local/airflow-logs
+        mc mb --ignore-existing local/airflow-logs       
         echo "All MinIO buckets initialized successfully."
     networks:
       - city-rover-net
@@ -460,16 +461,26 @@ services:
     depends_on:
       kafka-1:
         condition: service_started
+      minio:
+        condition: service_started
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka-1:19092
-      KAFKA_RAW_TOPIC: rover-telemetry-protobuf
+      KAFKA_SPATIAL_TOPIC: rover-telemetry-protobuf
+      KAFKA_PHYSIO_TOPIC: physio-telemetry-protobuf
       KAFKA_ENRICHED_TOPIC: rover-telemetry-enriched
       KAFKA_GROUP_ID: feature-transform-zio
+      # ... checkpoint env vars (below) ...
+      CHECKPOINT_ENDPOINT: http://minio:9002
+      CHECKPOINT_ACCESS_KEY: minioadmin
+      CHECKPOINT_SECRET_KEY: minioadmin
+      CHECKPOINT_BUCKET: cityrover-checkpoints
+      CHECKPOINT_PREFIX: transform
+      CHECKPOINT_JOB_VERSION: v1
+      # ... metrics, log, JVM ...
       METRICS_HTTP_PORT: 9084
       METRICS_ENABLED: "true"
       METRICS_NAMESPACE: cityrover_transform_zio
       LOG_LEVEL: INFO
-      # JVM tuning for the 5m window's state + Kafka buffers
       JAVA_OPTS: "-Xmx2G -XX:+UseG1GC"
     ports:
       - "9084:9084"          # Prometheus /metrics

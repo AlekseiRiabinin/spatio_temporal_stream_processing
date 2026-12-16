@@ -266,22 +266,21 @@ final class CheckpointStore(
         }.toMap
 
 object CheckpointStore:
-
   def layer(
     endpoint: URI,
     accessKey: String,
     secretKey: String,
+    region: String,
     bucket: String,
     prefix: String
   ): ZLayer[Any, Throwable, CheckpointStore] =
     val s3Layer: ZLayer[Any, Throwable, S3] =
       zio.s3.live(
-        region         = Region.US_EAST_1,
+        region         = Region.of(region),
         credentials    = AwsBasicCredentials.create(accessKey, secretKey),
         uriEndpoint    = Some(endpoint),
         forcePathStyle = Some(true)
       )
-
     s3Layer.flatMap { env =>
       val s3 = env.get[S3]
       ZLayer.succeed(new CheckpointStore(s3, bucket, prefix))

@@ -497,6 +497,7 @@ object Main extends ZIOAppDefault:
         endpoint  = java.net.URI.create(config.checkpoint.endpoint),
         accessKey = config.checkpoint.accessKey,
         secretKey = config.checkpoint.secretKey,
+        region    = config.checkpoint.region,
         bucket    = config.checkpoint.bucket,
         prefix    = config.checkpoint.prefix
       )

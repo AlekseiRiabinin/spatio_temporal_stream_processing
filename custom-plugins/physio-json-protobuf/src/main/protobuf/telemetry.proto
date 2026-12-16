@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package cityrover.telemetry;
+
+import "scalapb/scalapb.proto";
+
+option (scalapb.options) = {
+  flat_package: true;
+};
+
+// ============================================================
+// Raw physiological telemetry — one sample from the Wrist PPG
+// dataset (256 Hz).
+//
+// The physio-json-protobuf Connect plugin converts the JDBC
+// Source Connector's JSON (the athlete_telemetry rows) into
+// this message and produces it to `physio-telemetry-protobuf`.
+//
+// The transform job's `Consumer.streamPhysio` parses this
+// message (as `PhysioTelemetry.parseFrom`) from the topic, and
+// the `PhysioAligner` maps `ts` (session-relative ms) to
+// epoch-ms using `T0 + sessionOffset(athleteId) + native_ts`.
+//
+// `ts` is SESSION-RELATIVE milliseconds (`time_sec * 1000`
+// from the source dataset). It is NOT epoch-ms — the transform
+// job's `PhysioAligner` does the alignment. The plugin's
+// `JsonToPhysioTelemetry` parser computes `ts = time_sec * 1000`
+// (the JDBC column is in seconds; the proto is in ms).
+//
+// Field mapping from the JDBC `athlete_telemetry` row:
+//   record_id                          → athleteId
+//   time_sec                           → ts (× 1000, ms)
+//   is_r_peak                          → isRPeak
+//   chest_ecg                          → chestEcg
+//   wrist_ppg                          → wristPpg
+//   wrist_low_noise_accelerometer_x/y/z → lowNoiseAccelX/Y/Z
+//   wrist_wide_range_accelerometer_x/y/z → wideRangeAccelX/Y/Z
+//   wrist_gyro_x/y/z                   → gyroX/Y/Z
+//
+// Not carried (no proto field): id, sample_idx, wallclock_sec,
+// wrist_mag_x/y/z. The JDBC connector's JSON has them, but
+// the proto doesn't — the parser ignores them.
+//
+// The field numbers match the shared `telemetry.proto`'s
+// `PhysioTelemetry` (athleteId=1, ts=2, isRPeak=3, chestEcg=4,
+// wristPpg=5, lowNoiseAccelX/Y/Z=10/11/12, wideRangeAccelX/Y/Z
+// =13/14/15, gyroX/Y/Z=20/21/22). The transform job parses
+// the same field numbers — the wire format is identical.
+// ============================================================
+message PhysioTelemetry {
+  string athleteId = 1;
+  int64  ts        = 2;   // SESSION-RELATIVE ms (time_sec * 1000);
+                          // the transform job aligns it to epoch-ms
+
+  optional bool   isRPeak  = 3;   // ground-truth R-peak marker
+  optional double chestEcg = 4;   // mV
+  optional double wristPpg = 5;   // raw PPG
+
+  // Low-noise accelerometer (stillness / low-motion)
+  optional double lowNoiseAccelX = 10;
+  optional double lowNoiseAccelY = 11;
+  optional double lowNoiseAccelZ = 12;
+
+  // Wide-range accelerometer (high-motion, e.g. running/cycling)
+  optional double wideRangeAccelX = 13;
+  optional double wideRangeAccelY = 14;
+  optional double wideRangeAccelZ = 15;
+
+  // Wrist gyroscope
+  optional double gyroX = 20;
+  optional double gyroY = 21;
+  optional double gyroZ = 22;
+}

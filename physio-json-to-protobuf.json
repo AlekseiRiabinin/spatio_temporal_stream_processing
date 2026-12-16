@@ -1,0 +1,12 @@
+{
+  "name": "physio-json-to-protobuf",
+  "config": {
+    "connector.class": "cityrover.connect.PhysioJsonToProtobufConnector",
+    "tasks.max": "1",
+    "topics": "athlete-physio-raw-athlete_telemetry",
+    "output.topic": "physio-telemetry-protobuf",
+    "bootstrap.servers": "kafka-1:19092",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.storage.StringConverter"
+  }
+}
