@@ -12,7 +12,7 @@ import zio.kafka.serde.Serde
 import zio.stream.ZStream
 
 import cityrover.model.{PhysioEvent, SpatialEvent}
-import cityrover.telemetry.{PhysioTelemetry, Telemetry}
+import cityrover.telemetry.{PhysioTelemetry, SpatialTelemetry}
 import cityrover.util.AppConfig
 
 
@@ -62,12 +62,19 @@ object Consumer:
       .withProperty("enable.auto.commit", "false")
       .withClientId("feature-transform-zio")
 
-  /** Spatial telemetry stream: protobuf `Telemetry` → `SpatialEvent`.
+  /** Spatial telemetry stream: protobuf `SpatialTelemetry` → `SpatialEvent`.
     *
     * The wire field `roverId` is renamed to `athleteId` at this
     * boundary. The proto retains `roverId` for compatibility with the
-    * existing `rover-simulator` and `JsonToProtobufConnector`; the
-    * domain model uses the paper's vocabulary (`athleteId`).
+    * existing `rover-simulator` and the `spatial-json-protobuf`
+    * Connector; the domain model uses the paper's vocabulary
+    * (`athleteId`).
+    *
+    * The spatial-json-protobuf plugin maps the simulator's `rover-N`
+    * to one of the 19 Wrist PPG session IDs before producing to
+    * `rover-telemetry-protobuf`, so `proto.roverId` already carries a
+    * session ID here (e.g. `s1_high_resistance_bike`) — matching the
+    * physio stream's `athleteId` (the `record_id`).
     *
     * The proto's `edgeId` and `routeId` fields are ignored (the domain
     * type doesn't carry them; they're routing concepts, not athlete
@@ -91,7 +98,7 @@ object Consumer:
             ZIO.attempt {
               val t1Ms = record.record.timestamp()
               val tSrcMs = java.lang.System.currentTimeMillis()
-              val proto = Telemetry.parseFrom(record.record.value())
+              val proto = SpatialTelemetry.parseFrom(record.record.value())
               val event = SpatialEvent(
                 athleteId = proto.roverId,
                 lat       = proto.lat.getOrElse(0.0),

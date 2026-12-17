@@ -81,23 +81,20 @@ final case class WindowConfig(
 
 /** Per-athlete session offsets from `T0` (the first spatial event's ts).
   *
-  * The Wrist PPG dataset's physiological stream carries session-relative
-  * timestamps (`time_sec * 1000`). To join it with the spatial stream's
-  * epoch-ms timestamps, both must share a timeline. The transform job's
-  * `PhysioAligner` maps each physio event to epoch-ms as:
-  *
-  *   ts_epoch_ms = T0 + sessionOffset(athleteId) + native_ts
-  *
-  * where `sessionOffset(athleteId)` is this config's value, in
-  * milliseconds. Typical setup for the Wrist PPG dataset (sessions
-  * spaced 10 minutes apart):
+  * ...
+  * The Wrist PPG dataset has 19 sessions across 8 athletes
+  * (s1, s2, s3, s4, s5, s6, s8, s9 — no s7). The keys are the exact
+  * `record_id` values from `SELECT DISTINCT record_id FROM
+  * public.athlete_telemetry`:
   *
   * {{{
   * cityrover.alignment {
-  *   session-offsets {
-  *     "walking-session-1" = 0
-  *     "running-session-1" = 600000      # 10 minutes
-  *     "cycling-session-1" = 1200000     # 20 minutes
+  *   sessionOffsets {
+  *     "s1_high_resistance_bike" = 0
+  *     "s1_low_resistance_bike"  = 600000
+  *     "s1_walk"                 = 1200000
+  *     ...
+  *     "s9_walk"                 = 10800000
   *   }
   * }
   * }}}

@@ -3,8 +3,9 @@ package cityrover.model
 
 /** Domain representation of one raw spatial telemetry event.
   *
-  * The event is produced from a cityrover.telemetry.Telemetry
-  * protobuf message consumed from the spatial Kafka topic.
+  * The event is produced from a cityrover.telemetry.SpatialTelemetry
+  * protobuf message consumed from the spatial Kafka topic
+  * (`rover-telemetry-protobuf`).
   *
   * Timestamp:
   *   ts is epoch milliseconds (real wall-clock time).
@@ -13,7 +14,14 @@ package cityrover.model
   *
   * Identity:
   *   The legacy protobuf field roverId is mapped to athleteId
-  *   at the Kafka consumer boundary.
+  *   at the Kafka consumer boundary. The spatial-json-protobuf
+  *   Connect plugin maps the simulator's rover-N to one of the
+  *   19 Wrist PPG session IDs (s1_high_resistance_bike, s1_walk,
+  *   ...) before producing the protobuf, so the wire's roverId
+  *   already carries a session ID — matching the physio stream's
+  *   athleteId (the record_id). The transform job's keyed
+  *   stream-stream join therefore sees the same athleteId on
+  *   both sides.
   *
   * Optional protobuf fields (lat, lon, speed, heading) are
   * defaulted to 0.0 during deserialization.

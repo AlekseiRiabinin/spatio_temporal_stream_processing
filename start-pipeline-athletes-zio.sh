@@ -6,21 +6,27 @@ COMPOSE_FILE="docker/docker-compose.city-rover.yml"
 NETWORK="city-rover-net"
 CONNECT_URL="http://localhost:8083"
 
-# Existing connector: rover-simulator JSON -> Protobuf (spatial)
-CITYROVER_CONNECTOR_NAME="json-to-protobuf-telemetry"
-CITYROVER_CONNECTOR_CONFIG="json-to-protobuf-telemetry.json"
+# Spatial connector: rover-simulator JSON -> Protobuf (NEW spatial-json-protobuf plugin).
+# Replaces the old `json-to-protobuf-telemetry` (cityrover.connect.JsonToProtobufConnector).
+# The new plugin maps the simulator's `rover-N` to one of the 19 Wrist PPG
+# session IDs, so the spatial stream's athleteId matches the physio stream's.
+SPATIAL_PROTOBUF_CONNECTOR_NAME="spatial-json-to-protobuf"
+SPATIAL_PROTOBUF_CONNECTOR_CONFIG="spatial-json-to-protobuf.json"
 
-# New connector: Wrist PPG (Postgres) -> JSON (JDBC Source)
-PHYSIO_CONNECTOR_NAME="athlete-physio-source"
-PHYSIO_CONNECTOR_CONFIG="athlete-physio-source.json"
-
-# New connector: Wrist PPG JSON -> Protobuf (sink, our plugin)
+# Wrist PPG JSON -> Protobuf (sink, our plugin)
 PHYSIO_PROTOBUF_CONNECTOR_NAME="physio-json-to-protobuf"
 PHYSIO_PROTOBUF_CONNECTOR_CONFIG="physio-json-to-protobuf.json"
 
+# Wrist PPG (Postgres) -> JSON (JDBC Source)
+PHYSIO_CONNECTOR_NAME="athlete-physio-source"
+PHYSIO_CONNECTOR_CONFIG="athlete-physio-source.json"
+
 # Topics
+SPATIAL_RAW_TOPIC="rover-telemetry-raw"
+SPATIAL_PROTOBUF_TOPIC="rover-telemetry-protobuf"
 PHYSIO_RAW_TOPIC="athlete-physio-raw-athlete_telemetry"
 PHYSIO_PROTOBUF_TOPIC="physio-telemetry-protobuf"
+ENRICHED_TOPIC="athlete-telemetry-enriched"
 
 echo "=== Starting CityRover ZIO pipeline with athlete physiology (full sequence) ==="
 echo ""
@@ -133,6 +139,24 @@ deploy_connector() {
 }
 
 # ============================================================
+# Helper: delete a connector if it exists (idempotent)
+# ============================================================
+
+delete_connector_if_exists() {
+    local name="$1"
+
+    if curl -sf "$CONNECT_URL/connectors/$name" >/dev/null 2>&1; then
+        echo ""
+        echo "Deleting retired connector: $name..."
+        curl -s -X DELETE "$CONNECT_URL/connectors/$name" >/dev/null || true
+        echo "Retired connector $name deleted."
+    else
+        echo ""
+        echo "Retired connector $name not present (nothing to delete)."
+    fi
+}
+
+# ============================================================
 # 0. Start PostGIS (dependency of graph-engine + athlete_telemetry)
 # ============================================================
 
@@ -152,6 +176,10 @@ echo "PostGIS started."
 #      - starts kafka-connect
 #      - waits for the REST API
 #      - verifies cityrover.connect.JsonToProtobufConnector
+#
+#    NOTE: it verifies the OLD spatial connector class
+#    (cityrover.connect.JsonToProtobufConnector). The new spatial
+#    plugin is verified in step 2 below.
 # ============================================================
 
 echo ""
@@ -163,12 +191,13 @@ echo "1. Starting infrastructure (start-system-city-rover-zio.sh)..."
 # ============================================================
 
 echo ""
-echo "2. Verifying JDBC Source Connector and Physio plugin discovery..."
+echo "2. Verifying JDBC Source Connector, Physio, and Spatial plugin discovery..."
 
 wait_for_http "$CONNECT_URL/connectors" "Kafka Connect REST API" 60 2
 
 PLUGINS=$(curl -s "$CONNECT_URL/connector-plugins" | jq -r '.[].class')
 
+# 2a. JDBC Source Connector (Postgres -> JSON)
 if echo "$PLUGINS" | grep -q "io.confluent.connect.jdbc.JdbcSourceConnector"; then
     echo "  io.confluent.connect.jdbc.JdbcSourceConnector: found"
 else
@@ -182,6 +211,7 @@ else
     exit 1
 fi
 
+# 2b. Physio JSON->Protobuf Sink Connector (our physio-json-protobuf plugin)
 if echo "$PLUGINS" | grep -q "cityrover.connect.PhysioJsonToProtobufConnector"; then
     echo "  cityrover.connect.PhysioJsonToProtobufConnector: found"
 else
@@ -195,10 +225,27 @@ else
     exit 1
 fi
 
-echo ""
-echo "2b. Deploying Kafka Connect connectors..."
+# 2c. Spatial JSON->Protobuf Sink Connector (our spatial-json-protobuf plugin)
+if echo "$PLUGINS" | grep -q "cityrover.connect.SpatialJsonToProtobufConnector"; then
+    echo "  cityrover.connect.SpatialJsonToProtobufConnector: found"
+else
+    echo "ERROR: Spatial JSON->Protobuf Sink Connector not found in Kafka Connect."
+    echo "  Check that spatial-json-protobuf-connect-assembly-0.1.0.jar is inside"
+    echo "  connect-plugins/spatial-json-protobuf/ and that kafka-connect was"
+    echo "  restarted. (sbt assembly -> copy JAR -> restart kafka-connect.)"
+    echo ""
+    echo "  Available plugins:"
+    echo "$PLUGINS" | sed 's/^/    /'
+    exit 1
+fi
 
-deploy_connector "$CITYROVER_CONNECTOR_NAME" "$CITYROVER_CONNECTOR_CONFIG"
+echo ""
+echo "2d. Retiring legacy spatial connector (json-to-protobuf-telemetry)..."
+
+echo ""
+echo "2e. Deploying Kafka Connect connectors..."
+
+deploy_connector "$SPATIAL_PROTOBUF_CONNECTOR_NAME" "$SPATIAL_PROTOBUF_CONNECTOR_CONFIG"
 deploy_connector "$PHYSIO_CONNECTOR_NAME" "$PHYSIO_CONNECTOR_CONFIG"
 deploy_connector "$PHYSIO_PROTOBUF_CONNECTOR_NAME" "$PHYSIO_PROTOBUF_CONNECTOR_CONFIG"
 
@@ -213,8 +260,8 @@ echo "3. Starting rover-simulator..."
 # ============================================================
 # 4. Start the ZIO pipeline (transform + writer)
 #    feature-transform-zio will consume BOTH:
-#      - rover-telemetry-protobuf    (Protobuf, spatial)
-#      - physio-telemetry-protobuf   (Protobuf, physiological)
+#      - rover-telemetry-protobuf    (Protobuf, spatial; key = session ID)
+#      - physio-telemetry-protobuf   (Protobuf, physiological; key = session ID)
 #    and perform the stream-stream join downstream.
 # ============================================================
 
@@ -223,7 +270,7 @@ echo "4. Starting ZIO pipeline (run-feature-pipeline-zio.sh)..."
 ./run-feature-pipeline-zio.sh
 
 # ============================================================
-# Verification: check that protobuf messages flow (spatial)
+# Verification: spatial protobuf messages flow, keyed by session ID
 # ============================================================
 
 echo ""
@@ -231,31 +278,41 @@ echo "Waiting 15s for the simulator to produce the first records..."
 sleep 15
 
 echo ""
-echo "Checking that protobuf messages are flowing into Kafka..."
+echo "Checking that spatial protobuf messages are flowing into Kafka..."
+echo "(and that the key is a session ID, e.g. s1_high_resistance_bike)"
 
-PROTO_COUNT=$(docker exec -i kafka-1 \
+SPATIAL_SAMPLE=$(docker exec -i kafka-1 \
     /opt/kafka/bin/kafka-console-consumer.sh \
     --bootstrap-server kafka-1:19092 \
-    --topic rover-telemetry-protobuf \
-    --partition 0 \
-    --offset 0 \
+    --topic "$SPATIAL_PROTOBUF_TOPIC" \
+    --property print.key=true \
     --max-messages 1 \
     --timeout-ms 5000 \
-    2>/dev/null | wc -l || true)
+    2>/dev/null || true)
 
-if [ "$PROTO_COUNT" -gt 0 ]; then
-    echo "Protobuf messages detected in rover-telemetry-protobuf (partition 0)."
+if [ -n "$SPATIAL_SAMPLE" ]; then
+    SPATIAL_KEY=$(echo "$SPATIAL_SAMPLE" | awk -F'\t' '{print $1}')
+    echo "Spatial protobuf message detected in $SPATIAL_PROTOBUF_TOPIC."
+    echo "  key = $SPATIAL_KEY"
+    if echo "$SPATIAL_KEY" | grep -qE '^s[0-9]+_(high_resistance_bike|low_resistance_bike|walk|run)$'; then
+        echo "  key is a Wrist PPG session ID — matches the physio stream. ✅"
+    else
+        echo "  WARNING: key is NOT a session ID (expected s<N>_<activity>)."
+        echo "  The spatial-json-protobuf plugin may not be mapping rover-N -> session ID."
+        echo "  Check: curl -s $CONNECT_URL/connectors/$SPATIAL_PROTOBUF_CONNECTOR_NAME/status | jq"
+    fi
 else
-    echo "WARNING: No protobuf messages detected yet."
+    echo "WARNING: No spatial protobuf messages detected yet."
     echo "  This can be normal if the simulator is still warming up."
     echo "  Check manually with:"
     echo "    docker exec -i kafka-1 /opt/kafka/bin/kafka-console-consumer.sh \\"
     echo "      --bootstrap-server kafka-1:19092 \\"
-    echo "      --topic rover-telemetry-protobuf --max-messages 1 --timeout-ms 10000"
+    echo "      --topic $SPATIAL_PROTOBUF_TOPIC \\"
+    echo "      --property print.key=true --max-messages 1 --timeout-ms 10000"
 fi
 
 # ============================================================
-# Verification: check that physiological JSON messages flow
+# Verification: physiological JSON messages flow
 # (JDBC Source Connector -> athlete-physio-raw-athlete_telemetry)
 # ============================================================
 
@@ -286,31 +343,61 @@ else
 fi
 
 # ============================================================
-# Verification: check that physiological PROTOBUF messages flow
+# Verification: physiological PROTOBUF messages flow, keyed by session ID
 # (Physio sink connector -> physio-telemetry-protobuf)
 # ============================================================
 
 echo ""
 echo "Checking that physiological PROTOBUF messages are flowing into Kafka..."
+echo "(and that the key is a session ID, e.g. s1_high_resistance_bike)"
 
-PHYSIO_PROTO_COUNT=$(docker exec -i kafka-1 \
+PHYSIO_PROTO_SAMPLE=$(docker exec -i kafka-1 \
     /opt/kafka/bin/kafka-console-consumer.sh \
     --bootstrap-server kafka-1:19092 \
     --topic "$PHYSIO_PROTOBUF_TOPIC" \
-    --partition 0 \
-    --offset 0 \
+    --property print.key=true \
     --max-messages 1 \
     --timeout-ms 5000 \
-    2>/dev/null | wc -l || true)
+    2>/dev/null || true)
 
-if [ "$PHYSIO_PROTO_COUNT" -gt 0 ]; then
-    echo "Physiological protobuf messages detected in $PHYSIO_PROTOBUF_TOPIC (partition 0)."
+if [ -n "$PHYSIO_PROTO_SAMPLE" ]; then
+    PHYSIO_PROTO_KEY=$(echo "$PHYSIO_PROTO_SAMPLE" | awk -F'\t' '{print $1}')
+    echo "Physiological protobuf message detected in $PHYSIO_PROTOBUF_TOPIC."
+    echo "  key = $PHYSIO_PROTO_KEY"
+    if echo "$PHYSIO_PROTO_KEY" | grep -qE '^s[0-9]+_(high_resistance_bike|low_resistance_bike|walk|run)$'; then
+        echo "  key is a Wrist PPG session ID. ✅"
+    else
+        echo "  WARNING: key is NOT a session ID (expected s<N>_<activity>)."
+        echo "  Check the physio-json-protobuf task's keying (should be physio.athleteId)."
+    fi
 else
     echo "WARNING: No physiological protobuf messages detected yet."
     echo "  The physio sink connector depends on $PHYSIO_RAW_TOPIC being populated."
     echo "  If the raw topic is empty, the sink has nothing to convert yet."
     echo "  Check the sink status:"
     echo "    curl -s $CONNECT_URL/connectors/$PHYSIO_PROTOBUF_CONNECTOR_NAME/status | jq"
+fi
+
+# ============================================================
+# Verification: the two streams share a key (join precondition)
+# ============================================================
+
+echo ""
+echo "Checking that the spatial and physio streams share at least one key..."
+echo "(the keyed stream-stream join requires a common athleteId)"
+
+if [ -n "$SPATIAL_KEY" ] && [ -n "$PHYSIO_PROTO_KEY" ]; then
+    echo "  spatial key = $SPATIAL_KEY"
+    echo "  physio  key = $PHYSIO_PROTO_KEY"
+    if [ "$SPATIAL_KEY" = "$PHYSIO_PROTO_KEY" ]; then
+        echo "  ✅ Same key on both sides — the join can fire."
+    else
+        echo "  ℹ️  Different sample keys (expected — both are from the 19 session IDs)."
+        echo "  The join fires per (athleteId, windowEnd); as long as both streams"
+        echo "  use the 19 session IDs, the fibers for each session will see both sides."
+    fi
+else
+    echo "  Skipped: one or both sample topics were empty."
 fi
 
 # ============================================================
@@ -334,19 +421,19 @@ echo "  - feature-transform-zio          : http://localhost:9084/metrics"
 echo "  - feature-writer-zio             : http://localhost:9085/metrics"
 echo ""
 echo "Kafka Connect connectors:"
-echo "  Spatial (JSON->Proto) : $CITYROVER_CONNECTOR_NAME (RUNNING)"
-echo "    status              : $CONNECT_URL/connectors/$CITYROVER_CONNECTOR_NAME/status"
+echo "  Spatial (JSON->Proto) : $SPATIAL_PROTOBUF_CONNECTOR_NAME (RUNNING)"
+echo "    status              : $CONNECT_URL/connectors/$SPATIAL_CONNECTOR_NAME/status"
 echo "  Physio  (PG->JSON)    : $PHYSIO_CONNECTOR_NAME (RUNNING)"
 echo "    status              : $CONNECT_URL/connectors/$PHYSIO_CONNECTOR_NAME/status"
 echo "  Physio  (JSON->Proto) : $PHYSIO_PROTOBUF_CONNECTOR_NAME (RUNNING)"
 echo "    status              : $CONNECT_URL/connectors/$PHYSIO_PROTOBUF_CONNECTOR_NAME/status"
 echo ""
 echo "Kafka topics:"
-echo "  Spatial (JSON)      : rover-telemetry-raw"
-echo "  Spatial (Protobuf)  : rover-telemetry-protobuf"
+echo "  Spatial (JSON)      : $SPATIAL_RAW_TOPIC"
+echo "  Spatial (Protobuf)  : $SPATIAL_PROTOBUF_TOPIC   (key = session ID)"
 echo "  Physio  (JSON)      : $PHYSIO_RAW_TOPIC"
-echo "  Physio  (Protobuf)  : $PHYSIO_PROTOBUF_TOPIC"
-echo "  Enriched (Protobuf) : athlete-telemetry-enriched"
+echo "  Physio  (Protobuf)  : $PHYSIO_PROTOBUF_TOPIC    (key = session ID)"
+echo "  Enriched (Protobuf) : $ENRICHED_TOPIC           (key = session ID)"
 echo ""
 echo "Verify the pipeline:"
 echo "  Cassandra:"

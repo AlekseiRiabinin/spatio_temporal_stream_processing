@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package cityrover.telemetry;
+
+import "scalapb/scalapb.proto";
+
+option (scalapb.options) = {
+  flat_package: true;
+};
+
+// ============================================================
+// Raw spatial telemetry — one event from the rover-simulator.
+//
+// The spatial-json-protobuf Connect plugin converts the
+// simulator's JSON (`rover-telemetry-raw`) into this message
+// and produces it to `rover-telemetry-protobuf`.
+//
+// The transform job's `Consumer.streamSpatial` parses this
+// message (as `SpatialTelemetry.parseFrom`) from the topic.
+// The `SpatialAligner` captures T0 from the first spatial
+// event's `ts` and passes `ts` through (it is already epoch-ms).
+// The `Consumer.scala` boundary renames `roverId` → `athleteId`.
+//
+// `ts` is EPOCH milliseconds (real wall-clock time from the
+// simulator). It is NOT session-relative — the spatial stream
+// is already on the shared epoch-ms timeline.
+//
+// Field mapping from the rover-simulator's JSON:
+//   roverId → roverId   (the plugin maps rover-N → session ID;
+//                        the transform job renames roverId → athleteId)
+//   ts      → ts        (epoch-ms, passed through)
+//   lat     → lat
+//   lon     → lon
+//   speed   → speed
+//   heading → heading
+//   edgeId  → edgeId
+//   routeId → routeId
+//
+// The `roverId` field carries a Wrist PPG session ID
+// (s1_high_resistance_bike, s1_walk, ...) after the plugin's
+// `JsonToSpatialTelemetry` mapping — not the simulator's
+// `rover-1..rover-N`. The wire field name stays `roverId` for
+// compatibility with the shared telemetry.proto; the transform
+// job's `Consumer.scala` renames it to `athleteId` so the
+// spatial stream's key matches the physio stream's key
+// (record_id → athleteId).
+//
+// The field numbers match the shared `telemetry.proto`'s
+// `SpatialTelemetry` (roverId=1, ts=2, lat=3, lon=4, speed=5,
+// heading=6, edgeId=7, routeId=8). The transform job parses
+// the same field numbers — the wire format is identical.
+// ============================================================
+message SpatialTelemetry {
+  string roverId = 1;
+  int64  ts      = 2;   // EPOCH ms (real wall-clock time);
+                        // the transform job passes it through
+
+  optional double lat     = 3;
+  optional double lon     = 4;
+  optional double speed   = 5;
+  optional double heading = 6;
+
+  optional string edgeId  = 7;
+  optional string routeId = 8;
+}
