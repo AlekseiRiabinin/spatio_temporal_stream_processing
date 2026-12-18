@@ -46,12 +46,37 @@ final case class StampedPhysioEvent(
   tSrcMs: Long
 )
 
+/** Merged input event — either a spatial event or a physio event,
+  * tagged so the downstream pipeline can dispatch.
+  *
+  * Produced by `Consumer.streamBoth` (single subscription over both
+  * topics). This is the `InputEvent` ADT the architecture diagram
+  * calls `mergedInput()`.
+  */
+sealed trait InputEvent:
+  def offset: Offset
+  def t1Ms: Long
+  def tSrcMs: Long
+
+final case class SpatialInput(
+  stamped: StampedSpatialEvent,
+  offset: Offset
+) extends InputEvent:
+  def t1Ms: Long   = stamped.t1Ms
+  def tSrcMs: Long = stamped.tSrcMs
+
+final case class PhysioInput(
+  stamped: StampedPhysioEvent,
+  offset: Offset
+) extends InputEvent:
+  def t1Ms: Long   = stamped.t1Ms
+  def tSrcMs: Long = stamped.tSrcMs
+
 
 object Consumer:
 
-  /** Build `ConsumerSettings` from the full `AppConfig`. Both streams
-    * share the same settings (same broker, same group, same tuning);
-    * only the subscription topic differs.
+  /** Build `ConsumerSettings` from the full `AppConfig`. Both topics
+    * share the same settings (same broker, same group, same tuning).
     */
   def settings(config: AppConfig): ConsumerSettings =
     ConsumerSettings(config.kafka.bootstrapServers.split(",").toList)
@@ -62,26 +87,108 @@ object Consumer:
       .withProperty("enable.auto.commit", "false")
       .withClientId("feature-transform-zio")
 
-  /** Spatial telemetry stream: protobuf `SpatialTelemetry` → `SpatialEvent`.
+  /** Single subscription over BOTH topics (spatial + physio), then
+    * dispatch by `record.record.topic()`.
     *
-    * The wire field `roverId` is renamed to `athleteId` at this
-    * boundary. The proto retains `roverId` for compatibility with the
-    * existing `rover-simulator` and the `spatial-json-protobuf`
-    * Connector; the domain model uses the paper's vocabulary
-    * (`athleteId`).
+    * **Why one `plainStream` instead of two:** a `Consumer` has a
+    * single subscription. Calling `plainStream` twice on the same
+    * `Consumer` — once for `spatialTopic`, once for `physioTopic` —
+    * replaces the first subscription with the second (or, if the
+    * streams are merged, one of them completing drops its topics from
+    * the subscription). The observed symptom was the subscription
+    * changing from `[physio, spatial]` to `[spatial]` and the physio
+    * partitions being revoked — the physio stream was dropped, no
+    * physio records were consumed, and the join never fired.
     *
-    * The spatial-json-protobuf plugin maps the simulator's `rover-N`
-    * to one of the 19 Wrist PPG session IDs before producing to
-    * `rover-telemetry-protobuf`, so `proto.roverId` already carries a
-    * session ID here (e.g. `s1_high_resistance_bike`) — matching the
-    * physio stream's `athleteId` (the `record_id`).
+    * This `plainStream` subscribes to `Subscription.topics(spatialTopic,
+    * physioTopic)` — one subscription, both topics — and each record
+    * is parsed as `SpatialTelemetry` or `PhysioTelemetry` depending
+    * on which topic it came from. The result is a merged
+    * `ZStream[Consumer, Throwable, InputEvent]`, which the downstream
+    * pipeline consumes as `mergedInput()`.
     *
-    * The proto's `edgeId` and `routeId` fields are ignored (the domain
-    * type doesn't carry them; they're routing concepts, not athlete
-    * monitoring).
-    *
-    * Yields `(StampedSpatialEvent, Offset)`. The offset is committed
-    * by `Main` after the enriched record is produced.
+    * Yields `InputEvent` (either `SpatialInput` or `PhysioInput`),
+    * each carrying its `Offset` (committed by `Main` after the
+    * enriched record is produced) and the Kafka timing stamps
+    * (`t1Ms`, `tSrcMs`).
+    */
+  def streamBoth(
+    config: AppConfig
+  ): ZStream[Consumer, Throwable, InputEvent] =
+    ZStream.serviceWithStream[Consumer] { consumer =>
+      consumer
+        .plainStream(
+          Subscription.topics(config.kafka.spatialTopic, config.kafka.physioTopic),
+          Serde.byteArray,
+          Serde.byteArray
+        )
+        .mapChunksZIO { chunk =>
+          ZIO.foreach(chunk) { record =>
+            ZIO.attempt {
+              val t1Ms   = record.record.timestamp()
+              val tSrcMs = java.lang.System.currentTimeMillis()
+              val topic  = record.record.topic()
+              val bytes  = record.record.value()
+
+              if (topic == config.kafka.spatialTopic) {
+                val proto = SpatialTelemetry.parseFrom(bytes)
+                val event = SpatialEvent(
+                  athleteId = proto.roverId,
+                  lat       = proto.lat.getOrElse(0.0),
+                  lon       = proto.lon.getOrElse(0.0),
+                  ts        = proto.ts,
+                  speed     = proto.speed.getOrElse(0.0),
+                  heading   = proto.heading.getOrElse(0.0)
+                )
+                SpatialInput(
+                  StampedSpatialEvent(event, t1Ms, tSrcMs),
+                  record.offset
+                )
+              } else {
+                val proto = PhysioTelemetry.parseFrom(bytes)
+                val event = PhysioEvent(
+                  athleteId       = proto.athleteId,
+                  ts              = proto.ts,
+                  isRPeak         = proto.isRPeak.getOrElse(false),
+                  chestEcg        = proto.chestEcg.getOrElse(0.0),
+                  wristPpg        = proto.wristPpg.getOrElse(0.0),
+                  lowNoiseAccelX  = proto.lowNoiseAccelX.getOrElse(0.0),
+                  lowNoiseAccelY  = proto.lowNoiseAccelY.getOrElse(0.0),
+                  lowNoiseAccelZ  = proto.lowNoiseAccelZ.getOrElse(0.0),
+                  wideRangeAccelX = proto.wideRangeAccelX.getOrElse(0.0),
+                  wideRangeAccelY = proto.wideRangeAccelY.getOrElse(0.0),
+                  wideRangeAccelZ = proto.wideRangeAccelZ.getOrElse(0.0),
+                  gyroX           = proto.gyroX.getOrElse(0.0),
+                  gyroY           = proto.gyroY.getOrElse(0.0),
+                  gyroZ           = proto.gyroZ.getOrElse(0.0)
+                )
+                PhysioInput(
+                  StampedPhysioEvent(event, t1Ms, tSrcMs),
+                  record.offset
+                )
+              }
+            }
+          }.map(Chunk.fromIterable)
+        }
+    }
+
+  // ============================================================
+  // Backwards-compatible per-stream helpers
+  //
+  // If other code still calls `streamSpatial` / `streamPhysio`
+  // directly (e.g. tests, or a Main that hasn't been updated to
+  // use `streamBoth`), they are kept here as filter+collect on the
+  // merged stream. Note: calling THESE two on the same Consumer
+  // (as the old Main did) would re-introduce the bug — they each
+  // build a `plainStream` with only their own topic. Use
+  // `streamBoth` in the Main, not these. These are provided only
+  // for code that wants a single-topic stream in isolation.
+  // ============================================================
+
+  /** Spatial-only stream (single-topic subscription). Kept for
+    * callers that want only the spatial topic — do NOT call this
+    * together with `streamPhysio` on the same `Consumer`; use
+    * `streamBoth` instead.
     */
   def streamSpatial(
     config: AppConfig
@@ -96,10 +203,10 @@ object Consumer:
         .mapChunksZIO { chunk =>
           ZIO.foreach(chunk) { record =>
             ZIO.attempt {
-              val t1Ms = record.record.timestamp()
+              val t1Ms   = record.record.timestamp()
               val tSrcMs = java.lang.System.currentTimeMillis()
-              val proto = SpatialTelemetry.parseFrom(record.record.value())
-              val event = SpatialEvent(
+              val proto  = SpatialTelemetry.parseFrom(record.record.value())
+              val event  = SpatialEvent(
                 athleteId = proto.roverId,
                 lat       = proto.lat.getOrElse(0.0),
                 lon       = proto.lon.getOrElse(0.0),
@@ -113,22 +220,9 @@ object Consumer:
         }
     }
 
-  /** Physiological telemetry stream: protobuf `PhysioTelemetry` →
-    * `PhysioEvent`.
-    *
-    * The `athleteId` is carried through unchanged — the physio ingestion
-    * already produces it (from `record_id` at the JSON→protobuf
-    * converter, or from the source's `record_id` if the converter
-    * renames). No rename at this boundary.
-    *
-    * The event's `ts` is **session-relative ms**, not epoch-ms. The
-    * `PhysioAligner` in `Main` maps it to epoch-ms before the event
-    * enters the window state machine.
-    *
-    * All `optional` proto fields default to `0.0` / `false` on parse.
-    *
-    * Yields `(StampedPhysioEvent, Offset)`. The offset is committed by
-    * `Main` after the enriched record is produced.
+  /** Physio-only stream (single-topic subscription). Kept for callers
+    * that want only the physio topic — do NOT call this together with
+    * `streamSpatial` on the same `Consumer`; use `streamBoth` instead.
     */
   def streamPhysio(
     config: AppConfig
@@ -143,10 +237,10 @@ object Consumer:
         .mapChunksZIO { chunk =>
           ZIO.foreach(chunk) { record =>
             ZIO.attempt {
-              val t1Ms = record.record.timestamp()
+              val t1Ms   = record.record.timestamp()
               val tSrcMs = java.lang.System.currentTimeMillis()
-              val proto = PhysioTelemetry.parseFrom(record.record.value())
-              val event = PhysioEvent(
+              val proto  = PhysioTelemetry.parseFrom(record.record.value())
+              val event  = PhysioEvent(
                 athleteId       = proto.athleteId,
                 ts              = proto.ts,
                 isRPeak         = proto.isRPeak.getOrElse(false),

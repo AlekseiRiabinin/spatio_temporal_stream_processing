@@ -6,4 +6,7 @@ COPY target/scala-3.9.0/feature-transform-zio-assembly-0.1.0-SNAPSHOT.jar /app/a
 
 EXPOSE 9084
 
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+ENTRYPOINT ["java", \
+  "--sun-misc-unsafe-memory-access=allow", \
+  "--enable-native-access=ALL-UNNAMED", \
+  "-jar", "/app/app.jar"]

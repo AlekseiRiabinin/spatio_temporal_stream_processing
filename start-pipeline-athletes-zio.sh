@@ -242,6 +242,8 @@ fi
 echo ""
 echo "2d. Retiring legacy spatial connector (json-to-protobuf-telemetry)..."
 
+delete_connector_if_exists "json-to-protobuf-telemetry"
+
 echo ""
 echo "2e. Deploying Kafka Connect connectors..."
 
@@ -422,7 +424,7 @@ echo "  - feature-writer-zio             : http://localhost:9085/metrics"
 echo ""
 echo "Kafka Connect connectors:"
 echo "  Spatial (JSON->Proto) : $SPATIAL_PROTOBUF_CONNECTOR_NAME (RUNNING)"
-echo "    status              : $CONNECT_URL/connectors/$SPATIAL_CONNECTOR_NAME/status"
+echo "    status              : $CONNECT_URL/connectors/$SPATIAL_PROTOBUF_CONNECTOR_NAME/status"
 echo "  Physio  (PG->JSON)    : $PHYSIO_CONNECTOR_NAME (RUNNING)"
 echo "    status              : $CONNECT_URL/connectors/$PHYSIO_CONNECTOR_NAME/status"
 echo "  Physio  (JSON->Proto) : $PHYSIO_PROTOBUF_CONNECTOR_NAME (RUNNING)"

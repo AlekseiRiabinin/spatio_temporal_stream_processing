@@ -105,6 +105,63 @@ verify_network() {
 }
 
 # ============================================================
+# Helper: build a custom Kafka Connect plugin JAR and copy it
+# into connect-plugins/<name>/
+#
+# Args:
+#   $1 = plugin name (e.g. "spatial-json-protobuf")
+#   $2 = expected JAR filename
+# ============================================================
+
+build_and_copy_plugin() {
+    local plugin_name="$1"
+    local jar_name="$2"
+
+    local plugin_dir="$PROJECT_ROOT/custom-plugins/$plugin_name"
+    local jar_src="$plugin_dir/target/scala-3.3.8/$jar_name"
+    local dest_dir="$PROJECT_ROOT/connect-plugins/$plugin_name"
+    local jar_dest="$dest_dir/$jar_name"
+
+    echo ""
+    echo "Checking plugin: $plugin_name"
+
+    if [ ! -f "$jar_src" ]; then
+        echo "Plugin JAR not found:"
+        echo "  $jar_src"
+        echo ""
+        echo "Building plugin..."
+
+        (
+            cd "$plugin_dir" || exit 1
+            sbt clean assembly
+        )
+
+        if [ $? -ne 0 ]; then
+            echo "ERROR: Failed to build plugin $plugin_name."
+            exit 1
+        fi
+    fi
+
+    mkdir -p "$dest_dir"
+
+    if [ -f "$jar_dest" ]; then
+        echo "Plugin JAR already exists:"
+        echo "  $jar_dest"
+        echo "Skipping copy."
+    else
+        echo "Copying plugin JAR..."
+        echo "  From: $jar_src"
+        echo "  To:   $jar_dest"
+        cp "$jar_src" "$jar_dest"
+        if [ $? -ne 0 ]; then
+            echo "ERROR: Failed to copy plugin JAR $plugin_name."
+            exit 1
+        fi
+        echo "Plugin JAR copied successfully."
+    fi
+}
+
+# ============================================================
 # 0. Check Docker
 # ============================================================
 
@@ -167,9 +224,11 @@ echo "2. Creating Kafka topics..."
 docker exec kafka-1 bash -c '
     topics=(
         "rover-telemetry-raw:4"
-        "rover-telemetry-enriched:4"
         "rover-telemetry-protobuf:4"
         "rover-analytics:4"
+        "athlete-physio-raw-athlete_telemetry:4"
+        "physio-telemetry-protobuf:4"
+        "athlete-telemetry-enriched:4"
     )
 
     for topic in "${topics[@]}"; do
@@ -206,55 +265,12 @@ echo "Kafka topics initialized."
 echo ""
 echo "3. Starting Kafka Connect..."
 
-# ------------------------------------------------------------
-# CityRover JSON → Protobuf Kafka Connect plugin
-# ------------------------------------------------------------
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$SCRIPT_DIR"
 
-CITYROVER_PLUGIN_DIR="$PROJECT_ROOT/custom-plugins/cityrover-json-protobuf"
-CITYROVER_JAR="$CITYROVER_PLUGIN_DIR/target/scala-3.3.8/cityrover-json-protobuf-connect-assembly-0.1.0.jar"
-
-CONNECT_PLUGINS_DIR="$PROJECT_ROOT/connect-plugins/cityrover-json-protobuf"
-DESTINATION_JAR="$CONNECT_PLUGINS_DIR/cityrover-json-protobuf-connect-assembly-0.1.0.jar"
-
-echo "Checking CityRover JSON → Protobuf Kafka Connect plugin..."
-
-if [ ! -f "$CITYROVER_JAR" ]; then
-    echo "CityRover connector JAR not found:"
-    echo "  $CITYROVER_JAR"
-    echo ""
-    echo "Building connector..."
-
-    (
-        cd "$CITYROVER_PLUGIN_DIR" || exit 1
-        sbt clean assembly
-    )
-
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to build CityRover connector."
-        exit 1
-    fi
-fi
-
-mkdir -p "$CONNECT_PLUGINS_DIR"
-
-if [ -f "$DESTINATION_JAR" ]; then
-    echo "CityRover connector JAR already exists:"
-    echo "  $DESTINATION_JAR"
-    echo "Skipping copy."
-else
-    echo "Copying CityRover connector JAR..."
-    echo "  From: $CITYROVER_JAR"
-    echo "  To:   $DESTINATION_JAR"
-    cp "$CITYROVER_JAR" "$DESTINATION_JAR"
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to copy CityRover connector JAR."
-        exit 1
-    fi
-    echo "CityRover connector JAR copied successfully."
-fi
+# Build/copy the two custom plugins
+build_and_copy_plugin "spatial-json-protobuf" "spatial-json-protobuf-connect-assembly-0.1.0.jar"
+build_and_copy_plugin "physio-json-protobuf"  "physio-json-protobuf-connect-assembly-0.1.0.jar"
 
 docker compose \
     -f "$COMPOSE_FILE" \
@@ -269,28 +285,34 @@ wait_for_http \
     2
 
 # ------------------------------------------------------------
-# Verify CityRover connector discovery
+# Verify connector plugin discovery
 # ------------------------------------------------------------
 
 echo ""
 echo "Checking Kafka Connect plugin discovery..."
 
-CONNECTOR_CLASS="cityrover.connect.JsonToProtobufConnector"
+for CONNECTOR_CLASS in \
+    "cityrover.connect.SpatialJsonToProtobufConnector" \
+    "cityrover.connect.PhysioJsonToProtobufConnector"; do
 
-if curl -fsS "http://localhost:8083/connector-plugins" \
-    | jq -e --arg class "$CONNECTOR_CLASS" \
-    '.[] | select(.class == $class)' >/dev/null; then
+    if curl -fsS "http://localhost:8083/connector-plugins" \
+        | jq -e --arg class "$CONNECTOR_CLASS" \
+        '.[] | select(.class == $class)' >/dev/null; then
 
-    echo "CityRover JSON → Protobuf connector detected:"
-    echo "  $CONNECTOR_CLASS"
+        echo "  $CONNECTOR_CLASS: detected"
 
-else
-    echo "ERROR: CityRover JSON → Protobuf connector was not detected."
-    echo ""
-    echo "Available connector plugins:"
-    curl -fsS "http://localhost:8083/connector-plugins" | jq
-    exit 1
-fi
+    else
+        echo "ERROR: Connector plugin not detected: $CONNECTOR_CLASS"
+        echo ""
+        echo "Available connector plugins:"
+        curl -fsS "http://localhost:8083/connector-plugins" | jq
+        exit 1
+    fi
+done
+
+# (The JDBC Source Connector is provided by the kafka-connect-jdbc plugin
+#  in connect-plugins/kafka-connect-jdbc/ — verified separately by
+#  start-pipeline-athletes-zio.sh step 2a.)
 
 # ============================================================
 # 4. Start MinIO
@@ -351,10 +373,12 @@ docker compose \
 verify_network "cityrover-graph-engine"
 
 echo "Waiting for graph-engine to complete..."
-if docker wait cityrover-graph-engine >/dev/null 2>&1; then
+GRAPH_ENGINE_EXIT=$(docker wait cityrover-graph-engine 2>/dev/null || echo "1")
+
+if [ "$GRAPH_ENGINE_EXIT" = "0" ]; then
     echo "graph-engine completed."
 else
-    echo "ERROR: graph-engine did not complete successfully."
+    echo "ERROR: graph-engine exited with code $GRAPH_ENGINE_EXIT."
     docker logs --tail 100 cityrover-graph-engine || true
     exit 1
 fi
@@ -417,21 +441,22 @@ docker network inspect "$NETWORK" \
 
 echo ""
 echo "============================================================"
-echo "=== CityRover ZIO system is running ======================="
+echo "=== CityRover ZIO infrastructure is running =============="
 echo "============================================================"
 echo ""
 
-echo "Services:"
+echo "Services started by this script:"
 echo "  - kafka-1"
 echo "  - kafka-connect"
 echo "  - minio"
 echo "  - cassandra"
 echo "  - graph-engine"
-echo "  - rover-simulator"
 echo "  - prometheus"
 echo "  - grafana"
-echo "  - feature-transform-zio"
-echo "  - feature-writer-zio"
+
+echo ""
+echo "(rover-simulator, feature-transform-zio, feature-writer-zio are"
+echo " started by start-pipeline-athletes-zio.sh / run-feature-pipeline-zio.sh)"
 
 echo ""
 echo "Endpoints:"
@@ -442,13 +467,11 @@ echo "  MinIO S3 API:                   http://localhost:9002"
 echo "  Cassandra CQL:                  localhost:9042"
 echo "  Prometheus UI:                  http://localhost:9095"
 echo "  Grafana UI:                     http://localhost:3000"
-echo "  feature-transform-zio /metrics: http://localhost:9084/metrics"
-echo "  feature-writer-zio /metrics:    http://localhost:9085/metrics"
 
 echo ""
 echo "Docker network:"
 echo "  $NETWORK"
 
 echo ""
-echo "CityRover ZIO system startup complete."
+echo "CityRover ZIO infrastructure startup complete."
 echo ""
