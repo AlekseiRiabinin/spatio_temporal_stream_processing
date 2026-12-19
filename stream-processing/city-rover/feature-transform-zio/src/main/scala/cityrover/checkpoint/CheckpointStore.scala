@@ -4,10 +4,6 @@ import zio._
 import zio.s3._
 import zio.stream.ZStream
 
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
-import software.amazon.awssdk.regions.Region
-
-import java.net.URI
 import java.nio.charset.StandardCharsets
 
 
@@ -56,6 +52,27 @@ final case class LoadedCheckpoint(
 
 /** Snapshot storage on MinIO/S3.
   *
+  * The store is **stateless** except for `bucket` + `prefix` — it
+  * pulls the `S3` client from the ZIO environment (`ZIO[S3, …]`) on
+  * every call. The `S3` client itself is provided **once** at the top
+  * of the job (`Main`'s `provideLayer`), so all 19 athletes' fibers
+  * share a single `S3` client and its single Netty event loop.
+  *
+  * **Why the `S3` client is not built inside this store's layer.**
+  * The per-athlete checkpointing design calls `saveForAthlete` /
+  * `loadLatestForAthlete` **per athlete** (one per fiber, in parallel
+  * at startup for the restore). If the `S3` client were built inside
+  * this store's layer — and that layer were provided per-fiber — each
+  * athlete would get its own `S3` client. The AWS SDK's
+  * `NettyNioAsyncHttpClient` shares an `EventLoopGroup` across
+  * clients, so closing one client (when its fiber's scope closes)
+  * terminates the shared event loop group → all other in-flight
+  * `listObjects` / `getObject` / `putObject` fail with
+  * `event executor terminated`. That was the observed crash. Building
+  * the `S3` layer **once** at the top (a long-lived singleton) and
+  * providing it to the whole job fixes it: one client, one event loop,
+  * alive for the entire `run`.
+  *
   * Two layouts:
   *
   *   - **Whole-state** (`save` / `loadLatest`):
@@ -81,7 +98,6 @@ final case class LoadedCheckpoint(
   * manifest (defensive; shouldn't happen with the write ordering).
   */
 final class CheckpointStore(
-  s3: S3,
   bucket: String,
   prefix: String
 ):
@@ -96,7 +112,7 @@ final class CheckpointStore(
     spatialOffsets: Map[String, Long],
     physioOffsets: Map[String, Long],
     jobVersion: String
-  ): ZIO[Any, Throwable, CheckpointManifest] =
+  ): ZIO[S3, Throwable, CheckpointManifest] =
     saveWithPrefix(
       basePrefix     = prefix,
       checkpointId   = checkpointId,
@@ -106,7 +122,7 @@ final class CheckpointStore(
       jobVersion     = jobVersion
     )
 
-  def loadLatest: ZIO[Any, Throwable, Option[LoadedCheckpoint]] =
+  def loadLatest: ZIO[S3, Throwable, Option[LoadedCheckpoint]] =
     loadLatestWithPrefix(prefix)
 
   // ============================================================
@@ -120,7 +136,7 @@ final class CheckpointStore(
     spatialOffsets: Map[String, Long],
     physioOffsets: Map[String, Long],
     jobVersion: String
-  ): ZIO[Any, Throwable, CheckpointManifest] =
+  ): ZIO[S3, Throwable, CheckpointManifest] =
     saveWithPrefix(
       basePrefix     = s"$prefix/$athleteId",
       checkpointId   = checkpointId,
@@ -132,11 +148,16 @@ final class CheckpointStore(
 
   def loadLatestForAthlete(
     athleteId: String
-  ): ZIO[Any, Throwable, Option[LoadedCheckpoint]] =
+  ): ZIO[S3, Throwable, Option[LoadedCheckpoint]] =
     loadLatestWithPrefix(s"$prefix/$athleteId")
 
   // ============================================================
   // Shared implementation
+  //
+  // Every method pulls the S3 client from the ZIO environment via
+  // `ZIO.serviceWithZIO[S3]`. The S3 client is a long-lived
+  // singleton provided once at the top of the job — no per-call
+  // construction, no per-call close.
   // ============================================================
 
   private def saveWithPrefix(
@@ -146,7 +167,7 @@ final class CheckpointStore(
     spatialOffsets: Map[String, Long],
     physioOffsets: Map[String, Long],
     jobVersion: String
-  ): ZIO[Any, Throwable, CheckpointManifest] =
+  ): ZIO[S3, Throwable, CheckpointManifest] =
     val stateKey    = s"$basePrefix/$checkpointId/state.bin"
     val manifestKey = s"$basePrefix/$checkpointId/manifest.json"
 
@@ -164,26 +185,28 @@ final class CheckpointStore(
     val manifestBytes = renderManifest(manifest).getBytes(StandardCharsets.UTF_8)
     val manifestChunk = Chunk.fromArray(manifestBytes)
 
-    for
-      _ <- s3.putObject(
-        bucketName    = bucket,
-        key           = stateKey,
-        contentLength = stateBytes.length.toLong,
-        content       = ZStream.fromChunk(stateChunk),
-        options       = UploadOptions.default
-      )
-      _ <- s3.putObject(
-        bucketName    = bucket,
-        key           = manifestKey,
-        contentLength = manifestBytes.length.toLong,
-        content       = ZStream.fromChunk(manifestChunk),
-        options       = UploadOptions.fromContentType("application/json")
-      )
-    yield manifest
+    ZIO.serviceWithZIO[S3] { s3 =>
+      for
+        _ <- s3.putObject(
+          bucketName    = bucket,
+          key           = stateKey,
+          contentLength = stateBytes.length.toLong,
+          content       = ZStream.fromChunk(stateChunk),
+          options       = UploadOptions.default
+        )
+        _ <- s3.putObject(
+          bucketName    = bucket,
+          key           = manifestKey,
+          contentLength = manifestBytes.length.toLong,
+          content       = ZStream.fromChunk(manifestChunk),
+          options       = UploadOptions.fromContentType("application/json")
+        )
+      yield manifest
+    }
 
   private def loadLatestWithPrefix(
     basePrefix: String
-  ): ZIO[Any, Throwable, Option[LoadedCheckpoint]] =
+  ): ZIO[S3, Throwable, Option[LoadedCheckpoint]] =
     for
       manifests <- listManifests(basePrefix)
       latest    <- ZIO.foreach(manifests.sortBy(-_.createdAtMs)) { m =>
@@ -193,22 +216,28 @@ final class CheckpointStore(
 
   private def listManifests(
     basePrefix: String
-  ): ZIO[Any, Throwable, List[CheckpointManifest]] =
-    s3.listAllObjects(bucket, ListObjectOptions.from(basePrefix, MaxKeys.Max))
-      .filter(_.key.endsWith("/manifest.json"))
-      .mapZIO(obj => readObjectAsString(obj.key).map(parseManifest))
-      .runCollect
-      .map(_.toList)
+  ): ZIO[S3, Throwable, List[CheckpointManifest]] =
+    ZIO.serviceWithZIO[S3] { s3 =>
+      s3.listAllObjects(bucket, ListObjectOptions.from(basePrefix, MaxKeys.Max))
+        .filter(_.key.endsWith("/manifest.json"))
+        .mapZIO(obj => readObjectAsString(obj.key).map(parseManifest))
+        .runCollect
+        .map(_.toList)
+    }
 
-  private def readObjectAsString(key: String): ZIO[Any, Throwable, String] =
-    s3.getObject(bucket, key)
-      .runCollect
-      .map(chunk => new String(chunk.toArray, StandardCharsets.UTF_8))
+  private def readObjectAsString(key: String): ZIO[S3, Throwable, String] =
+    ZIO.serviceWithZIO[S3] { s3 =>
+      s3.getObject(bucket, key)
+        .runCollect
+        .map(chunk => new String(chunk.toArray, StandardCharsets.UTF_8))
+    }
 
-  private def loadState(stateKey: String): ZIO[Any, Throwable, Array[Byte]] =
-    s3.getObject(bucket, stateKey)
-      .runCollect
-      .map(_.toArray)
+  private def loadState(stateKey: String): ZIO[S3, Throwable, Array[Byte]] =
+    ZIO.serviceWithZIO[S3] { s3 =>
+      s3.getObject(bucket, stateKey)
+        .runCollect
+        .map(_.toArray)
+    }
 
   // ============================================================
   // Manifest JSON (hand-written; the shape is fixed)
@@ -266,22 +295,20 @@ final class CheckpointStore(
         }.toMap
 
 object CheckpointStore:
+
+  /** Layer that depends on `S3` — the `S3` client is **not** built
+    * here; it is provided once at the top of the job (`Main`'s
+    * `provideLayer`) via `zio.s3.live(...)`.
+    *
+    * The store itself is a stateless singleton (just `bucket` +
+    * `prefix`); every call pulls `S3` from the ZIO environment. This
+    * is what allows all 19 athletes' fibers to share the one `S3`
+    * client (and its one Netty event loop) — no per-fiber S3 client
+    * construction, no premature close → no `event executor
+    * terminated`.
+    */
   def layer(
-    endpoint: URI,
-    accessKey: String,
-    secretKey: String,
-    region: String,
     bucket: String,
     prefix: String
-  ): ZLayer[Any, Throwable, CheckpointStore] =
-    val s3Layer: ZLayer[Any, Throwable, S3] =
-      zio.s3.live(
-        region         = Region.of(region),
-        credentials    = AwsBasicCredentials.create(accessKey, secretKey),
-        uriEndpoint    = Some(endpoint),
-        forcePathStyle = Some(true)
-      )
-    s3Layer.flatMap { env =>
-      val s3 = env.get[S3]
-      ZLayer.succeed(new CheckpointStore(s3, bucket, prefix))
-    }
+  ): ZLayer[S3, Nothing, CheckpointStore] =
+    ZLayer.fromZIO(ZIO.service[S3].map(s3 => new CheckpointStore(bucket, prefix)))

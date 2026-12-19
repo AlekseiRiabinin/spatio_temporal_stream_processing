@@ -1,6 +1,7 @@
 package cityrover.checkpoint
 
 import zio._
+import zio.s3.S3
 
 import cityrover.window.WindowState
 
@@ -36,10 +37,15 @@ import cityrover.window.WindowState
   * fiber on chunk commit). The coordinator reads that athlete's entry
   * at snapshot time.
   *
-  * **The manifest.** Each athlete's snapshot has its own
-  * `CheckpointManifest` (same shape as the whole-state one, but scoped
-  * to one athlete). The store's `save` / `loadLatest` need to be
-  * scoped by `athleteId` — see `CheckpointStore`'s per-athlete methods.
+  * **The S3 client.** `snapshot` and `restore` require `S3` in the ZIO
+  * environment. The `S3` client (and its Netty event loop) is a
+  * long-lived singleton provided once at the top of the job (`Main`'s
+  * `provideLayer`), so all 19 athletes' fibers share the one client —
+  * no per-fiber S3 client construction, no premature close. Building
+  * the `S3` client inside `CheckpointStore.layer` (per-call / per-fiber)
+  * was the cause of the `event executor terminated` crash: multiple
+  * clients sharing a Netty `EventLoopGroup`, one closing → all in-flight
+  * `listObjects` fail.
   *
   * **Consistency.** The state and the offsets are captured in the same
   * `mapChunksZIO` (after the chunk's commit), so the snapshot is
@@ -64,13 +70,16 @@ final class CheckpointCoordinator(
     * manifest, so restore seeks the fiber's consumer to the right
     * position.
     *
+    * Requires `S3` in the environment (the store's `saveForAthlete`
+    * calls the S3 client). The `S3` is provided once at the top level.
+    *
     * Returns the manifest (for logging / metrics).
     */
   def snapshot(
     athleteId: String,
     state: WindowState,
     offsets: CheckpointCoordinator.Offsets
-  ): ZIO[Any, Throwable, CheckpointManifest] =
+  ): ZIO[S3, Throwable, CheckpointManifest] =
     for
       bytes    <- WindowStateCodec.encode(state)
       cpId     = generateCheckpointId(athleteId)
@@ -91,10 +100,13 @@ final class CheckpointCoordinator(
     * that athlete has a prior snapshot, `None` otherwise. Each athlete
     * restores independently — one athlete's slow restore doesn't block
     * another's fiber.
+    *
+    * Requires `S3` in the environment (the store's `loadLatestForAthlete`
+    * calls the S3 client). The `S3` is provided once at the top level.
     */
   def restore(
     athleteId: String
-  ): ZIO[Any, Throwable, Option[(WindowState, CheckpointCoordinator.Offsets)]] =
+  ): ZIO[S3, Throwable, Option[(WindowState, CheckpointCoordinator.Offsets)]] =
     for
       loaded <- store.loadLatestForAthlete(athleteId)
       result <- loaded match

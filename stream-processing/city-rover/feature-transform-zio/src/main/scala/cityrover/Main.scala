@@ -8,7 +8,13 @@ import zio.metrics.connectors.prometheus.PrometheusPublisher
 import zio.metrics.connectors.{MetricsConfig => ZioMetricsConfig, prometheus}
 import zio.metrics.Metric
 import zio.metrics.Metric.Histogram
+import zio.s3.S3
 import zio.stream.ZStream
+
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
+import software.amazon.awssdk.regions.Region
+
+import java.net.URI
 
 import cityrover.alignment.{PhysioAligner, SpatialAligner}
 import cityrover.checkpoint.{
@@ -32,6 +38,7 @@ import cityrover.model.{
 }
 import cityrover.util.{AppConfig, ConfigLoader}
 import cityrover.window.{EventTimeWindow, WindowState}
+
 
 object Main extends ZIOAppDefault:
 
@@ -187,11 +194,11 @@ object Main extends ZIOAppDefault:
     * `mapZIO`). The state is per-athlete — a snapshot of one athlete's
     * state doesn't pause another athlete's fiber.
     *
-    * The `Producer` is shared (it's a service, thread-safe). The
-    * `StreamMetrics` are shared (the histograms are global; the
-    * `stream` label distinguishes spatial/physio, not per-athlete).
-    * The offsets are per-athlete — each fiber commits its own stream's
-    * offsets after producing that athlete's fired events.
+    * The `S3` client is **shared** — it is provided once at the top of
+    * the job, so all 19 athletes' fibers share the one `S3` client (and
+    * its one Netty event loop) for `coordinator.restore` /
+    * `coordinator.snapshot`. Building the `S3` client per-fiber was the
+    * cause of the `event executor terminated` crash.
     */
   private def athletePipeline(
     athleteId: String,
@@ -199,7 +206,7 @@ object Main extends ZIOAppDefault:
     metrics: Metrics,
     coordinator: CheckpointCoordinator,
     substream: ZStream[Consumer, Throwable, InputEvent]
-  ): ZIO[Consumer & Producer, Throwable, Unit] =
+  ): ZIO[Consumer & Producer & S3, Throwable, Unit] =
     for
       restored <- coordinator.restore(athleteId)
       initialState   = restored.map(_._1).getOrElse(WindowState.empty)
@@ -276,6 +283,10 @@ object Main extends ZIOAppDefault:
   /** The `mapChunksZIO` body, extracted to a named function. Flat body:
     * a few `val`s, then one `*>` chain. No nested `{}` blocks inside
     * the stream operator.
+    *
+    * Requires `Producer` (to produce enriched events) and `S3` (for
+    * `maybeSnapshot` → `coordinator.snapshot` → `store.saveForAthlete`
+    * → `s3.putObject`). Both are shared top-level services.
     */
   private def processChunk(
     athleteId: String,
@@ -285,7 +296,7 @@ object Main extends ZIOAppDefault:
     coordinator: CheckpointCoordinator,
     lastSnapshotAt: Ref[Long],
     eventCount: Ref[Long]
-  ): ZIO[Producer, Throwable, Chunk[Nothing]] =
+  ): ZIO[Producer & S3, Throwable, Chunk[Nothing]] =
     val steps = chunk.toSeq
 
     val allOffsets = OffsetBatch(steps.map(_.offset))
@@ -309,9 +320,10 @@ object Main extends ZIOAppDefault:
     val updateOffsets: ZIO[Any, Nothing, Unit] =
       computeOffsets(steps).flatMap(coordinator.updateOffsets(athleteId, _))
 
-    val snapshot = maybeSnapshot(
-      athleteId, stateAfterChunk, coordinator, lastSnapshotAt, eventCount, steps.size
-    ).as(Chunk.empty)
+    val snapshot: ZIO[S3, Throwable, Chunk[Nothing]] =
+      maybeSnapshot(
+        athleteId, stateAfterChunk, coordinator, lastSnapshotAt, eventCount, steps.size
+      ).as(Chunk.empty)
 
     elementMetrics *>
     produceEffect *>
@@ -388,6 +400,9 @@ object Main extends ZIOAppDefault:
     * it from the last `StepOutput.state` in the chunk. The state size
     * and event rate are passed to the policy; the fixed policy ignores
     * them, the adaptive policy uses them.
+    *
+    * Requires `S3` (the `coordinator.snapshot` → `store.saveForAthlete`
+    * → `s3.putObject`). The `S3` is the shared top-level client.
     */
   private def maybeSnapshot(
     athleteId: String,
@@ -396,7 +411,7 @@ object Main extends ZIOAppDefault:
     lastSnapshotAt: Ref[Long],
     eventCount: Ref[Long],
     chunkSize: Int
-  ): ZIO[Any, Throwable, Unit] =
+  ): ZIO[S3, Throwable, Unit] =
     for
       _     <- eventCount.update(_ + chunkSize)
       now   <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -438,7 +453,7 @@ object Main extends ZIOAppDefault:
     coordinator: CheckpointCoordinator,
     spatialAligner: SpatialAligner,
     physioAligner: PhysioAligner
-  ): ZStream[Consumer & Producer, Throwable, Nothing] =
+  ): ZStream[Consumer & Producer & S3, Throwable, Nothing] =
     mergedInput(config, spatialAligner, physioAligner)
       .groupByKey(athleteIdOf) { case (athleteId, substream) =>
         ZStream.fromZIO(
@@ -468,6 +483,21 @@ object Main extends ZIOAppDefault:
     )
 
   // ============================================================
+  // S3 layer — built ONCE at the top, shared by all athletes' fibers
+  // ============================================================
+
+  private def s3Layer(config: AppConfig): ZLayer[Any, Throwable, S3] =
+    zio.s3.live(
+      region         = Region.of(config.checkpoint.region),
+      credentials    = AwsBasicCredentials.create(
+                         config.checkpoint.accessKey,
+                         config.checkpoint.secretKey
+                       ),
+      uriEndpoint    = Some(URI.create(config.checkpoint.endpoint)),
+      forcePathStyle = Some(true)
+    )
+
+  // ============================================================
   // Run
   // ============================================================
 
@@ -493,16 +523,20 @@ object Main extends ZIOAppDefault:
 
       checkpointPolicy = CheckpointPolicy.fixed(config.checkpoint.interval)
 
-      checkpointStoreLayer = CheckpointStore.layer(
-        endpoint  = java.net.URI.create(config.checkpoint.endpoint),
-        accessKey = config.checkpoint.accessKey,
-        secretKey = config.checkpoint.secretKey,
-        region    = config.checkpoint.region,
-        bucket    = config.checkpoint.bucket,
-        prefix    = config.checkpoint.prefix
-      )
-
-      store <- ZIO.service[CheckpointStore].provideLayer(checkpointStoreLayer)
+      // ── S3 / CheckpointStore / CheckpointCoordinator — built ONCE ──
+      //
+      // The S3 client (and its Netty event loop) is a long-lived
+      // singleton provided to the whole run. All 19 athletes' fibers
+      // share it via `coordinator.restore` / `coordinator.snapshot`
+      // (which now require `S3` from the environment). This is the fix
+      // for the `event executor terminated` crash — the S3 client is
+      // no longer built per-fiber / per-call.
+      s3 = s3Layer(config)
+      storeLayer = s3 >>> CheckpointStore.layer(
+                     config.checkpoint.bucket,
+                     config.checkpoint.prefix
+                   )
+      store <- ZIO.service[CheckpointStore].provideLayer(storeLayer)
 
       (coordinator, _offsetsRef) <- CheckpointCoordinator.make(
         store,
@@ -525,7 +559,7 @@ object Main extends ZIOAppDefault:
         )
         .fork
 
-      pipelineStream: ZStream[Consumer & Producer, Throwable, Nothing] =
+      pipelineStream: ZStream[Consumer & Producer & S3, Throwable, Nothing] =
         pipeline(
           config,
           metrics,
@@ -534,9 +568,17 @@ object Main extends ZIOAppDefault:
           physioAligner
         )
 
+      // ── Provide the shared S3 to the pipeline ──
+      //
+      // `pipelineStream` requires `Consumer & Producer & S3` (the S3
+      // via `coordinator.restore` / `coordinator.snapshot` in each
+      // athlete's fiber). The `S3` layer is built ONCE here and provided
+      // to the whole stream — one S3 client, one Netty event loop,
+      // shared by all 19 athletes' fibers.
       _ <- pipelineStream.runDrain.provideSomeLayer(
         ZLayer.scoped(Consumer.make(consumerSettings)) ++
-          ZLayer.scoped(Producer.make(producerSettings))
+          ZLayer.scoped(Producer.make(producerSettings)) ++
+          s3
       )
 
       _ <- serverFiber.interrupt
