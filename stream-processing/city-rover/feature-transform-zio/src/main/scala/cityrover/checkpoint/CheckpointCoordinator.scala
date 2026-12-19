@@ -82,7 +82,7 @@ final class CheckpointCoordinator(
   ): ZIO[S3, Throwable, CheckpointManifest] =
     for
       bytes    <- WindowStateCodec.encode(state)
-      cpId     = generateCheckpointId(athleteId)
+      cpId      = generateCheckpointId(athleteId)
       manifest <- store.saveForAthlete(
                     athleteId      = athleteId,
                     checkpointId   = cpId,

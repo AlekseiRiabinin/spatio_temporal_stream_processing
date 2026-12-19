@@ -5,6 +5,7 @@ import zio.s3._
 import zio.stream.ZStream
 
 import java.nio.charset.StandardCharsets
+import scala.util.Try
 
 
 /** The checkpoint manifest — the pointer to a snapshot.
@@ -96,6 +97,14 @@ final case class LoadedCheckpoint(
   * sorts by `createdAtMs`, and picks the latest. If the latest manifest
   * points at a missing state object, recovery falls back to the previous
   * manifest (defensive; shouldn't happen with the write ordering).
+  *
+  * **Robustness:** `parseManifest` is **total** — a manifest that fails
+  * to parse (old format, corrupt JSON, missing field) returns `None`
+  * and is **skipped** (logged at WARN) by `listManifests`, rather than
+  * throwing and killing the whole `restore` / the job. The regexes
+  * tolerate optional whitespace around the `:` (the `renderManifest`
+  * writes `"field": "value"` with a space; the old regex expected no
+  * space and never matched its own output).
   */
 final class CheckpointStore(
   bucket: String,
@@ -204,23 +213,52 @@ final class CheckpointStore(
       yield manifest
     }
 
+  /** Load the **latest** checkpoint under `basePrefix`.
+    *
+    * `listManifests` lists the manifests (skipping unparseable ones),
+    * sorts by `createdAtMs` descending, and — crucially — **only
+    * `loadState`s the latest one** (1 `getObject`), not all of them.
+    * The previous version did `ZIO.foreach(manifests.sortBy(…)) {
+    * loadState }` which downloaded **every** snapshot's state.bin
+    * (34× the S3 traffic for an athlete with 34 snapshots) and then
+    * took `.headOption` — only the first was used.
+    */
   private def loadLatestWithPrefix(
     basePrefix: String
   ): ZIO[S3, Throwable, Option[LoadedCheckpoint]] =
     for
       manifests <- listManifests(basePrefix)
-      latest    <- ZIO.foreach(manifests.sortBy(-_.createdAtMs)) { m =>
-                     loadState(m.stateKey).map(bytes => LoadedCheckpoint(m, bytes))
-                   }.map(_.headOption)
+      latest    <- manifests.sortBy(-_.createdAtMs).headOption match
+                     case None    => ZIO.none
+                     case Some(m) => loadState(m.stateKey).map(b => Some(LoadedCheckpoint(m, b)))
     yield latest
 
+  /** List the manifests under `basePrefix`.
+    *
+    * `parseManifest` is total — a manifest that fails to parse (old
+    * format, corrupt JSON, missing field) returns `None` and is
+    * **skipped** (logged at WARN), not thrown. The old version threw
+    * `IllegalArgumentException` on the first unparseable manifest,
+    * which propagated through `mapZIO` → `runCollect` →
+    * `listManifests` → `loadLatestWithPrefix` → `restore` → the
+    * `athletePipeline` fiber → the job died → the container
+    * restarted. One bad manifest should not kill the whole job.
+    */
   private def listManifests(
     basePrefix: String
   ): ZIO[S3, Throwable, List[CheckpointManifest]] =
     ZIO.serviceWithZIO[S3] { s3 =>
       s3.listAllObjects(bucket, ListObjectOptions.from(basePrefix, MaxKeys.Max))
         .filter(_.key.endsWith("/manifest.json"))
-        .mapZIO(obj => readObjectAsString(obj.key).map(parseManifest))
+        .mapZIO { obj =>
+          readObjectAsString(obj.key).map(parseManifest).flatMap {
+            case Some(m) =>
+              ZIO.succeed(Some(m))
+            case None =>
+              ZIO.logWarning(s"Skipping unparseable manifest: ${obj.key}").as(None)
+          }
+        }
+        .collect { case Some(m) => m }
         .runCollect
         .map(_.toList)
     }
@@ -259,39 +297,67 @@ final class CheckpointStore(
   private def renderOffsets(offsets: Map[String, Long]): String =
     offsets.map { case (k, v) => s""""$k":$v""" }.mkString("{", ",", "}")
 
-  private def parseManifest(json: String): CheckpointManifest =
-    val checkpointId   = extractString(json, "checkpointId")
-    val createdAtMs    = extractLong(json, "createdAtMs")
-    val stateKey       = extractString(json, "stateKey")
-    val stateSizeBytes = extractLong(json, "stateSizeBytes")
-    val jobVersion     = extractString(json, "jobVersion")
-    val spatialOffsets = extractOffsets(json, "spatialOffsets")
-    val physioOffsets  = extractOffsets(json, "physioOffsets")
-    CheckpointManifest(
-      checkpointId, createdAtMs, stateKey, stateSizeBytes,
-      spatialOffsets, physioOffsets, jobVersion
-    )
+  /** Parse a manifest JSON. **Total** — returns `None` on any parse
+    * failure (missing field, malformed JSON, wrong type), rather than
+    * throwing. The caller (`listManifests`) skips the `None`s.
+    *
+    * The regexes in `extractString` / `extractLong` / `extractOffsets`
+    * tolerate optional whitespace around the `:` — `renderManifest`
+    * writes `"field": "value"` (with a space), so the old no-space
+    * regex `"$field":"([^"]*)"` never matched its own output and
+    * `parseManifest` always threw `manifest missing field:
+    * checkpointId`. The `\\s*:\\s*` fix makes the parser accept both
+    * `"field":"value"` and `"field": "value"`.
+    */
+  private def parseManifest(json: String): Option[CheckpointManifest] =
+    Try {
+      val checkpointId   = extractString(json, "checkpointId")
+      val createdAtMs    = extractLong(json, "createdAtMs")
+      val stateKey       = extractString(json, "stateKey")
+      val stateSizeBytes = extractLong(json, "stateSizeBytes")
+      val jobVersion     = extractString(json, "jobVersion")
+      val spatialOffsets = extractOffsets(json, "spatialOffsets")
+      val physioOffsets  = extractOffsets(json, "physioOffsets")
+      CheckpointManifest(
+        checkpointId, createdAtMs, stateKey, stateSizeBytes,
+        spatialOffsets, physioOffsets, jobVersion
+      )
+    }.toOption
 
+  /** Extract a string field. The regex allows optional whitespace
+    * around the `:` — `"field":"value"` and `"field": "value"` both
+    * match.
+    *
+    * Throws `IllegalArgumentException` if the field is missing —
+    * `parseManifest` wraps the extraction in `Try`, so the throw
+    * becomes `None`, not a job-killing defect. */
   private def extractString(json: String, field: String): String =
-    val pattern = s""""$field":"([^"]*)"""".r
+    val pattern = s""""$field"\\s*:\\s*"([^"]*)"""".r
     pattern.findFirstMatchIn(json).map(_.group(1)).getOrElse(
       throw new IllegalArgumentException(s"manifest missing field: $field")
     )
 
+  /** Extract a long field. Same whitespace tolerance as
+    * `extractString`. */
   private def extractLong(json: String, field: String): Long =
-    val pattern = s""""$field":(\\d+)""".r
+    val pattern = s""""$field"\\s*:\\s*(\\d+)""".r
     pattern.findFirstMatchIn(json).map(_.group(1).toLong).getOrElse(
       throw new IllegalArgumentException(s"manifest missing field: $field")
     )
 
+  /** Extract an offsets object field (`{"partition":offset, …}`). The
+    * regex tolerates optional whitespace around the `:` and the `{`.
+    * Returns `Map.empty` if the field is absent (an empty offsets map
+    * is a valid manifest — e.g. a checkpoint taken before any records
+    * were consumed). */
   private def extractOffsets(json: String, field: String): Map[String, Long] =
-    val pattern = s""""$field":\\{([^}]*)\\}""".r
+    val pattern = s""""$field"\\s*:\\s*\\{([^}]*)\\}""".r
     pattern.findFirstMatchIn(json) match
       case None => Map.empty
       case Some(m) =>
         m.group(1).split(",").iterator.filter(_.nonEmpty).map { entry =>
           val Array(k, v) = entry.split(":")
-          (k.stripPrefix("\"").stripSuffix("\""), v.toLong)
+          (k.stripPrefix("\"").stripSuffix("\"").trim, v.trim.toLong)
         }.toMap
 
 object CheckpointStore:

@@ -481,7 +481,7 @@ services:
       METRICS_ENABLED: "true"
       METRICS_NAMESPACE: cityrover_transform_zio
       LOG_LEVEL: INFO
-      JAVA_OPTS: "-Xmx2G -XX:+UseG1GC"
+      JAVA_TOOL_OPTIONS: "-Xmx4G -XX:+UseG1GC -Xlog:gc*:file=/tmp/gc.log:time,uptime:filecount=5,filesize=10M"
     ports:
       - "9084:9084"          # Prometheus /metrics
     networks:

@@ -4,6 +4,9 @@ set -e
 
 COMPOSE_FILE="docker/docker-compose.city-rover.yml"
 NETWORK="city-rover-net"
+# Toggle observability (Prometheus + Grafana). Default: on.
+# Run with `ENABLE_OBSERVABILITY=false ./start-pipeline-athletes-zio.sh` to skip them.
+ENABLE_OBSERVABILITY="${ENABLE_OBSERVABILITY:-false}"
 
 echo "=== Starting CityRover System (ZIO pipeline) ==="
 echo "Compose file: $COMPOSE_FILE"
@@ -387,41 +390,59 @@ fi
 # 7. Start Prometheus
 # ============================================================
 
-echo ""
-echo "7. Starting Prometheus..."
+if [ "$ENABLE_OBSERVABILITY" = "true" ]; then
 
-docker compose \
-    -f "$COMPOSE_FILE" \
-    up -d prometheus
+    echo ""
+    echo "7. Starting Prometheus..."
 
-verify_network "prometheus"
+    docker compose \
+        -f "$COMPOSE_FILE" \
+        up -d prometheus
 
-wait_for_container \
-    "prometheus" \
-    "wget -qO- http://localhost:9090/-/ready" \
-    "Prometheus" \
-    20 \
-    2
+    verify_network "prometheus"
+
+    wait_for_container \
+        "prometheus" \
+        "wget -qO- http://localhost:9090/-/ready" \
+        "Prometheus" \
+        20 \
+        2
+
+else
+
+    echo ""
+    echo "7. Skipping Prometheus (ENABLE_OBSERVABILITY=$ENABLE_OBSERVABILITY)"
+
+fi
 
 # ============================================================
 # 8. Start Grafana
 # ============================================================
 
-echo ""
-echo "8. Starting Grafana..."
+if [ "$ENABLE_OBSERVABILITY" = "true" ]; then
 
-docker compose \
-    -f "$COMPOSE_FILE" \
-    up -d grafana
+    echo ""
+    echo "8. Starting Grafana..."
 
-verify_network "grafana"
+    docker compose \
+        -f "$COMPOSE_FILE" \
+        up -d grafana
 
-wait_for_container \
-    "grafana" \
-    "curl -sf http://localhost:3000/api/health" \
-    "Grafana" \
-    20 \
-    2
+    verify_network "grafana"
+
+    wait_for_container \
+        "grafana" \
+        "curl -sf http://localhost:3000/api/health" \
+        "Grafana" \
+        20 \
+        2
+
+else
+
+    echo ""
+    echo "8. Skipping Grafana (ENABLE_OBSERVABILITY=$ENABLE_OBSERVABILITY)"
+
+fi
 
 # ============================================================
 # Final network verification

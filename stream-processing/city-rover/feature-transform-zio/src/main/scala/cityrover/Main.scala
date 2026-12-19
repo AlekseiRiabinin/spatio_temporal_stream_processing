@@ -413,24 +413,36 @@ object Main extends ZIOAppDefault:
     chunkSize: Int
   ): ZIO[S3, Throwable, Unit] =
     for
-      _     <- eventCount.update(_ + chunkSize)
-      now   <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
-      last  <- lastSnapshotAt.get
-      count <- eventCount.get
-      size  <- WindowStateCodec.sizeOf(state)
-      rate  = count.toDouble / math.max(1L, now - last) * 1000.0
-      interval <- coordinator.nextInterval(athleteId, size, rate)
+      _   <- eventCount.update(_ + chunkSize)
+      now <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
+      last <- lastSnapshotAt.get
 
-      _ <- ZIO.when((now - last) >= interval.toMillis) {
+      // The interval check first: for the fixed policy the interval is a
+      // constant (config.checkpoint.intervalMs); no state encode needed.
+      // For the adaptive policy the interval depends on size/rate — but
+      // the size/rate are only meaningful when we're about to snapshot,
+      // so computing them here (inside the `when`, after the coarse
+      // check) is fine.
+      intervalMs <- coordinator.nextInterval(athleteId, 0L, 0.0).map(_.toMillis)
+
+      _ <- ZIO.when((now - last) >= intervalMs) {
         for
-          offsets <- coordinator.currentOffsets(athleteId)
-          _       <- coordinator.snapshot(athleteId, state, offsets)
-          _       <- lastSnapshotAt.set(now)
-          _       <- eventCount.set(0L)
-          _       <- ZIO.logInfo(
-            s"Athlete $athleteId: snapshot taken " +
-              s"(state=$size bytes, rate=$rate ev/s)"
-          )
+          count   <- eventCount.get
+          size    <- WindowStateCodec.sizeOf(state)     // ← only when snapshotting
+          rate     = count.toDouble / math.max(1L, now - last) * 1000.0
+          realIntervalMs <- coordinator.nextInterval(athleteId, size, rate).map(_.toMillis)
+          _ <- ZIO.when((now - last) >= realIntervalMs) {
+            for
+              offsets <- coordinator.currentOffsets(athleteId)
+              _       <- coordinator.snapshot(athleteId, state, offsets)
+              _       <- lastSnapshotAt.set(now)
+              _       <- eventCount.set(0L)
+              _       <- ZIO.logInfo(
+                s"Athlete $athleteId: snapshot taken " +
+                  s"(state=$size bytes, rate=$rate ev/s)"
+              )
+            yield ()
+          }
         yield ()
       }
     yield ()
