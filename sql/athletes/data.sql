@@ -1,3 +1,4 @@
+-- Postgres
 CREATE TABLE IF NOT EXISTS public.athlete_telemetry (
     id                                       BIGSERIAL PRIMARY KEY,
     record_id                                TEXT             NOT NULL,
@@ -25,3 +26,58 @@ CREATE INDEX IF NOT EXISTS idx_athlete_telemetry_record_sample
     ON public.athlete_telemetry (record_id, sample_idx);
 CREATE INDEX IF NOT EXISTS idx_athlete_telemetry_id
     ON public.athlete_telemetry (id);
+
+
+-- Cassandra
+CREATE KEYSPACE IF NOT EXISTS athlete_telemetry
+  WITH replication = {
+    'class': 'SimpleStrategy',
+    'replication_factor': 1
+  };
+
+USE athlete_telemetry;
+
+CREATE TABLE IF NOT EXISTS athlete_features (
+  athlete_id               text,
+  window_end_ts            bigint,
+
+  -- raw spatial snapshot (latest event in the window)
+  ts                       bigint,
+  lat                      double,
+  lon                      double,
+  speed                    double,
+  heading                  double,
+
+  -- spatial / motion aggregates  (SpatialWindowFeatures)
+  speed_avg                double,
+  speed_std                double,
+  speed_max                double,
+  speed_min                double,
+  acceleration_avg         double,
+  jerk_avg                 double,
+  turn_rate_avg            double,
+  heading_change           double,
+  stops_count              int,
+  distance                 double,
+  idle_ratio               double,
+
+  -- physiological aggregates  (PhysioWindowFeatures)
+  heart_rate_avg           double,
+  hrv_rmssd                double,
+  ppg_signal_quality       double,
+  motion_intensity         double,
+  motion_artifact_ratio    double,
+
+  -- metadata / observability
+  feature_version          text,
+  feature_timestamp        bigint,
+  feature_latency_ms       bigint,
+  processing_time_ms       bigint,
+
+  -- LWW timestamp column — the windowEndTs (epoch-ms); the writer
+  -- binds USING TIMESTAMP = window_end_ts * 1000 (µs)
+  updated_at               bigint,
+
+  PRIMARY KEY (athlete_id, window_end_ts)
+)
+WITH CLUSTERING ORDER BY (window_end_ts DESC);

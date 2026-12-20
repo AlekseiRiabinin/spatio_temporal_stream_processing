@@ -507,7 +507,7 @@ services:
       CASSANDRA_PORT: 9042
       CASSANDRA_LOCAL_DC: datacenter1
       CASSANDRA_KEYSPACE: city_rover
-      CASSANDRA_TABLE: rover_features
+      CASSANDRA_TABLE: athlete_features
       CASSANDRA_CONSISTENCY: LOCAL_ONE
       METRICS_HTTP_PORT: 9085
       METRICS_ENABLED: "true"
