@@ -1,5 +1,19 @@
 #!/bin/bash
 
+# ============================================================
+# Starts the two ZIO pipeline jobs (plain JVM):
+#   - feature-transform-zio   : consumes spatial+physio protobuf,
+#                               windowed join, produces enriched events
+#                               (metrics on :9084)
+#   - feature-writer-zio      : consumes enriched events, writes to
+#                               Cassandra (metrics on :9085)
+#
+# Waits for both /metrics endpoints to become ready.
+# Called by start-pipeline-athletes-zio.sh (step 4).
+# Assumes the infrastructure (Kafka, MinIO, Cassandra, Kafka Connect,
+# and the deployed connectors) is already up.
+# ============================================================
+
 set -e
 
 COMPOSE_FILE="docker/docker-compose.city-rover.yml"

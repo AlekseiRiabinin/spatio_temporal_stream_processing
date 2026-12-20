@@ -1,5 +1,23 @@
 #!/bin/bash
 
+# ============================================================
+# End-to-end startup of the CityRover pipeline with athlete
+# physiology — the top-level orchestrator:
+#
+#   0. PostGIS (real_deal/analytics)
+#   1. Infrastructure  -> ./start-system-city-rover-zio.sh
+#   2. Deploy the three Kafka Connect connectors:
+#        - spatial-json-to-protobuf   (rover-simulator JSON -> protobuf)
+#        - athlete-physio-source      (Postgres JDBC -> JSON)
+#        - physio-json-to-protobuf    (physio JSON -> protobuf)
+#   3. rover-simulator
+#   4. feature-transform-zio + feature-writer-zio
+#      -> ./run-feature-pipeline-zio.sh
+#   5. Verify the spatial/physio protobuf topics and the session-ID keys
+#
+# Run from the repo root (spatio_temporal_stream_processing/).
+# ============================================================
+
 set -e
 
 COMPOSE_FILE="docker/docker-compose.city-rover.yml"

@@ -24,6 +24,16 @@ scrape_configs:
     static_configs:
       - targets: ['flink-taskmanager-fs:9101']
 
+  - job_name: 'feature-transform-zio'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['feature-transform-zio:9084']
+
+  - job_name: 'feature-writer-zio'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['feature-writer-zio:9085']
+
   - job_name: 'minio'
     metrics_path: /minio/v2/metrics/cluster
     static_configs:

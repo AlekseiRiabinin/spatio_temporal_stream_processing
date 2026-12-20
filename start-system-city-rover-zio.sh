@@ -1,12 +1,29 @@
 #!/bin/bash
 
+# ============================================================
+# Starts the CityRover ZIO infrastructure (no pipeline jobs):
+#   - Kafka (kafka-1) + topic creation
+#   - Kafka Connect + the custom spatial/physio plugins
+#   - MinIO + bucket initialization (minio-setup)
+#   - Cassandra + graph-engine (one-shot, then exits)
+#   - Prometheus (toggle with ENABLE_PROMETHEUS)
+#   - Grafana (toggle with ENABLE_GRAFANA)
+#
+# Does NOT start the data producers or the ZIO pipeline jobs:
+#   - rover-simulator, feature-transform-zio, feature-writer-zio
+#     are started by start-pipeline-athletes-zio.sh.
+#
+# Called by start-pipeline-athletes-zio.sh (step 1).
+# ============================================================
+
 set -e
 
 COMPOSE_FILE="docker/docker-compose.city-rover.yml"
 NETWORK="city-rover-net"
 # Toggle observability (Prometheus + Grafana). Default: on.
-# Run with `ENABLE_OBSERVABILITY=false ./start-pipeline-athletes-zio.sh` to skip them.
-ENABLE_OBSERVABILITY="${ENABLE_OBSERVABILITY:-false}"
+# Run with `ENABLE_PROMETHEUS=false ./start-pipeline-athletes-zio.sh` to skip them.
+ENABLE_PROMETHEUS="${ENABLE_PROMETHEUS:-true}"
+ENABLE_GRAFANA="${ENABLE_GRAFANA:-false}"
 
 echo "=== Starting CityRover System (ZIO pipeline) ==="
 echo "Compose file: $COMPOSE_FILE"
@@ -390,7 +407,7 @@ fi
 # 7. Start Prometheus
 # ============================================================
 
-if [ "$ENABLE_OBSERVABILITY" = "true" ]; then
+if [ "$ENABLE_PROMETHEUS" = "true" ]; then
 
     echo ""
     echo "7. Starting Prometheus..."
@@ -411,7 +428,7 @@ if [ "$ENABLE_OBSERVABILITY" = "true" ]; then
 else
 
     echo ""
-    echo "7. Skipping Prometheus (ENABLE_OBSERVABILITY=$ENABLE_OBSERVABILITY)"
+    echo "7. Skipping Prometheus (ENABLE_OBSERVABILITY=$ENABLE_PROMETHEUS)"
 
 fi
 
@@ -419,7 +436,7 @@ fi
 # 8. Start Grafana
 # ============================================================
 
-if [ "$ENABLE_OBSERVABILITY" = "true" ]; then
+if [ "$ENABLE_GRAFANA" = "true" ]; then
 
     echo ""
     echo "8. Starting Grafana..."
@@ -440,7 +457,7 @@ if [ "$ENABLE_OBSERVABILITY" = "true" ]; then
 else
 
     echo ""
-    echo "8. Skipping Grafana (ENABLE_OBSERVABILITY=$ENABLE_OBSERVABILITY)"
+    echo "8. Skipping Grafana (ENABLE_OBSERVABILITY=$ENABLE_GRAFANA)"
 
 fi
 
