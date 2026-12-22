@@ -5,35 +5,50 @@ import zio._
 import org.slf4j.LoggerFactory
 
 
-/** Creates the keyspace and `rover_features` table on startup.
+/** Creates the keyspace and the `athlete_features` table on startup.
   *
   * Called once per job with the bootstrap session (no keyspace bound).
   * Uses `CREATE ... IF NOT EXISTS` so it's idempotent across restarts.
   *
-  * Schema design — one row per rover:
-  *   - Each window's partial record upserts ONLY its own columns.
-  *   - Cassandra's `INSERT` is an upsert: unmentioned columns are left
-  *     untouched, so 5s / 30s / 1m / 5m writes merge into the same row.
-  *   - The writer uses `USING TIMESTAMP = windowEndTs * 1000` (µs) so
-  *     replays and reordering converge via last-write-wins.
-  *   - Per-window `*_updated_at` columns carry the event-time boundary
-  *     for each group, so readers can tell which group in a mixed-
-  *     freshness row is stale.
+  * **Single-window schema — one row per (athlete_id, window_end_ts).**
   *
-  * Compaction: SizeTieredCompactionStrategy is the default for
-  * non-time-series tables. TimeWindowCompactionStrategy requires a
-  * time-based clustering column in the PK, which we don't have
-  * (one-row-per-rover, no clustering).
+  *   - `athlete_id` is the **session ID** (`s1_walk`,
+  *     `s2_high_resistance_bike`, …) — the partition key.
+  *   - `window_end_ts` is the event-time window boundary (epoch-ms) —
+  *     the clustering key, `CLUSTERING ORDER BY (window_end_ts DESC)`
+  *     (the latest window first).
+  *   - One row per `(athlete_id, window_end_ts)` — the `EnrichedTelemetryEvent`
+  *     produced by `feature-transform-zio` for each window firing.
+  *   - The raw spatial snapshot (`ts`, `lat`, `lon`, `speed`, `heading`) +
+  *     the `SpatialWindowFeatures` (12 fields) + the `PhysioWindowFeatures`
+  *     (5 fields — the `updatedAt` mirrors the `windowEndTs`, not a separate
+  *     column) + the metadata (`feature_version`, `feature_timestamp`,
+  *     `feature_latency_ms`, `processing_time_ms`) + the `updated_at`
+  *     (the `windowEndTs` — the LWW column).
+  *   - The writer uses `USING TIMESTAMP = window_end_ts * 1000` (µs) so
+  *     the at-least-once replay is idempotent (the LWW converges to the
+  *     same row — same key, same timestamp, same value → a no-op).
+  *
+  * **The keyspace** is `athlete_telemetry` (the `application.conf`'s
+  * `cassandra.keyspace` — the compose `CASSANDRA_KEYSPACE`). The table
+  * is `athlete_features` (the `cassandra.table` — the compose
+  * `CASSANDRA_TABLE`).
+  *
+  * **Compaction:** `SizeTieredCompactionStrategy` (the default — the
+  * table isn't a time-series — the `window_end_ts` is a clustering key,
+  * not a partition key — the `TimeWindowCompactionStrategy` would need
+  * the time column in the **partition** key). For the dev single-node,
+  * the default is fine.
   */
 object CassandraSchema:
 
   private val log = LoggerFactory.getLogger(getClass)
 
-  /** Create the keyspace and table. Idempotent.
+  /** Create the keyspace and the `athlete_features` table. Idempotent.
     *
     * @param session   bootstrap session (no keyspace bound)
-    * @param keyspace  target keyspace name
-    * @param table     target table name
+    * @param keyspace  target keyspace name (`athlete_telemetry`)
+    * @param table     target table name (`athlete_features`)
     */
   def initialize(session: CqlSession, keyspace: String, table: String): Unit =
     log.info(s"Initializing Cassandra schema (keyspace: $keyspace, table: $table)...")
@@ -54,94 +69,64 @@ object CassandraSchema:
     log.info(s"Keyspace '$keyspace' ensured.")
 
     // -------------------------------------------------------------------------
-    // Table — one row per rover.
+    // Table — one row per (athlete_id, window_end_ts).
     //
-    // `ts` is a regular column (NOT part of the PK): it holds the
-    // event-time of the latest sampled event, updated by every window
-    // write with the same `USING TIMESTAMP` as the window's own
-    // columns. It converges to the newest snapshot without affecting
-    // conflict resolution of feature columns.
+    // `athlete_id` is the session ID (`s1_walk`, `s2_high_resistance_bike`,
+    // …) — the partition key. `window_end_ts` is the event-time window
+    // boundary (epoch-ms) — the clustering key (DESC — latest window first).
+    //
+    // `updated_at` is the `windowEndTs` — the LWW column — the writer binds
+    // `USING TIMESTAMP = window_end_ts * 1000` (µs).
+    //
+    // The `spatial.updatedAt` / `physio.updatedAt` from the proto mirror
+    // `windowEndTs` — they are NOT separate columns (the `updated_at`
+    // column is the timestamp for both modalities).
     // -------------------------------------------------------------------------
     val tableCql =
       s"""
          |CREATE TABLE IF NOT EXISTS $keyspace.$table (
-         |    rover_id               text,
-         |    ts                     bigint,
+         |    athlete_id              text,
+         |    window_end_ts           bigint,
          |
-         |    edge_id                text,
-         |    route_id               text,
+         |    -- raw spatial snapshot (latest event in the window)
+         |    ts                      bigint,
+         |    lat                     double,
+         |    lon                     double,
+         |    speed                   double,
+         |    heading                 double,
          |
-         |    lat                    double,
-         |    lon                    double,
-         |    speed                  double,
-         |    heading                double,
+         |    -- spatial / motion aggregates (SpatialWindowFeatures)
+         |    speed_avg               double,
+         |    speed_std               double,
+         |    speed_max               double,
+         |    speed_min               double,
+         |    acceleration_avg        double,
+         |    jerk_avg                double,
+         |    turn_rate_avg           double,
+         |    heading_change          double,
+         |    stops_count             int,
+         |    distance                double,
+         |    idle_ratio              double,
          |
-         |    speed_avg_5s           double,
-         |    speed_max_5s           double,
-         |    speed_min_5s           double,
-         |    acceleration_avg_5s    double,
-         |    heading_change_5s      double,
-         |    distance_traveled_5s   double,
-         |    updated_at_5s          bigint,
+         |    -- physiological aggregates (PhysioWindowFeatures)
+         |    heart_rate_avg          double,
+         |    hrv_rmssd               double,
+         |    ppg_signal_quality      double,
+         |    motion_intensity        double,
+         |    motion_artifact_ratio   double,
          |
-         |    speed_avg_30s          double,
-         |    speed_std_30s          double,
-         |    acceleration_avg_30s   double,
-         |    jerk_avg_30s           double,
-         |    turn_rate_avg_30s      double,
-         |    stops_count_30s        int,
-         |    distance_traveled_30s  double,
-         |    updated_at_30s         bigint,
+         |    -- metadata / observability
+         |    feature_version         text,
+         |    feature_timestamp       bigint,
+         |    feature_latency_ms      bigint,
+         |    processing_time_ms      bigint,
          |
-         |    speed_avg_1m           double,
-         |    speed_std_1m           double,
-         |    acceleration_avg_1m    double,
-         |    jerk_avg_1m            double,
-         |    turn_rate_avg_1m       double,
-         |    idle_ratio_1m          double,
-         |    distance_traveled_1m   double,
-         |    congestion_level_1m    double,
-         |    updated_at_1m          bigint,
+         |    -- LWW timestamp (windowEndTs)
+         |    updated_at              bigint,
          |
-         |    speed_avg_5m           double,
-         |    speed_std_5m           double,
-         |    acceleration_avg_5m    double,
-         |    jerk_avg_5m            double,
-         |    turn_rate_avg_5m       double,
-         |    idle_ratio_5m          double,
-         |    distance_traveled_5m   double,
-         |    congestion_level_5m    double,
-         |    updated_at_5m          bigint,
-         |
-         |    grid_cell_id           bigint,
-         |    region_id              text,
-         |    snapped_edge_id        text,
-         |    snapped_lat            double,
-         |    snapped_lon            double,
-         |
-         |    route_progress         double,
-         |    route_deviation        double,
-         |    expected_speed         double,
-         |    speed_ratio            double,
-         |
-         |    driving_style_score    double,
-         |    anomaly_score          double,
-         |
-         |    feature_version        text,
-         |    feature_timestamp      bigint,
-         |    feature_latency_ms     bigint,
-         |
-         |    is_outlier             boolean,
-         |    is_gps_jump            boolean,
-         |    is_speed_anomaly       boolean,
-         |    is_heading_anomaly     boolean,
-         |
-         |    raw_event_hash         text,
-         |    processing_node        text,
-         |    processing_time_ms     bigint,
-         |
-         |    PRIMARY KEY (rover_id)
-         |) WITH compaction = {
+         |    PRIMARY KEY (athlete_id, window_end_ts)
+         |) WITH CLUSTERING ORDER BY (window_end_ts DESC)
+         |  AND compaction = {
          |      'class': 'SizeTieredCompactionStrategy'
          |  }
          |  AND default_time_to_live = 0;

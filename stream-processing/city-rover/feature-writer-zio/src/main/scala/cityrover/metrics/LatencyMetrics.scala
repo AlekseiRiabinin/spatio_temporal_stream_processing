@@ -3,28 +3,32 @@ package cityrover.metrics
 import zio._
 import zio.metrics.{Metric, MetricKeyType, MetricLabel}
 
-
 import cityrover.util.MetricsConfig
+
 
 /** Latency histograms for feature-writer-zio.
   *
-  * Mirrors the metric surface of the Flink writer job, with the
-  * runtime-specific stage renamed:
-  *   - kafka_to_flink_ms → kafka_to_zio_ms : t_src_ms - t1_ms   (broker → parse)
-  *   - flink_ms          → zio_ms          : t_write_start - t_src (parse → sink start)
-  *   - write_ms          : t2 - t_write_start   (Cassandra write duration)
-  *   - latency_ms        : t2 - t1              (end-to-end)
+  * The writer's stages (mirroring the transform job's `LatencyMetrics` —
+  * the `namespace = cityrover_writer_zio` distinguishes the job):
   *
-  * `kafka_to_zio_ms` replaces `kafka_to_flink_ms` because the writer
-  * runs on ZIO, not Flink. The metric name is consistent with the
-  * runtime: same formula, different suffix.
+  *   - `kafka_to_zio_ms`     : `t_src_ms − t1_ms` — the broker timestamp
+  *                              → the consumer parse (the consumer lag).
+  *   - `queue_ms`            : `t_write_start − t_src_ms` — the parse →
+  *                              the sink start (the queue wait in the
+  *                              writer's ZIO pipeline).
+  *   - `cassandra_write_ms`  : `t2 − t_write_start` — the sink start →
+  *                              the Cassandra `executeAsync` completion
+  *                              (the write duration).
+  *   - `latency_ms`          : `t2 − t1_ms` — the end-to-end (the broker
+  *                              timestamp → the Cassandra completion).
   *
   * ZIO metrics are global and name-keyed; registration happens implicitly
   * on first use. The Prometheus connector in `Main` reads them at scrape
   * time. There is no per-subtask registry like Flink's RuntimeContext.
   *
   * `namespace` and `subgroup` are attached as MetricLabels so Prometheus
-  * can distinguish this job from the transform job and filter by stage.
+  * can distinguish this job (`cityrover_writer_zio`) from the transform
+  * job (`cityrover_transform_zio`) and filter by stage (`writer`).
   */
 object LatencyMetrics:
 
@@ -74,23 +78,23 @@ object LatencyMetrics:
       config, subgroup
     )
 
-  /** Consumer parse → sink start (queue time). */
-  def zioMs(
+  /** Consumer parse → sink start (the queue time). */
+  def queueMs(
     config: MetricsConfig,
     subgroup: String
   ): Metric.Histogram[Double] =
     tagHistogram(
-      Metric.histogram("zio_ms", boundaries(config)),
+      Metric.histogram("queue_ms", boundaries(config)),
       config, subgroup
     )
 
-  /** Sink start → Cassandra completion. */
-  def writeMs(
+  /** Sink start → Cassandra completion (the write duration). */
+  def cassandraWriteMs(
     config: MetricsConfig,
     subgroup: String
   ): Metric.Histogram[Double] =
     tagHistogram(
-      Metric.histogram("write_ms", boundaries(config)),
+      Metric.histogram("cassandra_write_ms", boundaries(config)),
       config, subgroup
     )
 

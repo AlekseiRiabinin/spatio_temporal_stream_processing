@@ -11,27 +11,31 @@ import zio.kafka.consumer.{
 import zio.kafka.serde.Serde
 import zio.stream.ZStream
 
-import cityrover.telemetry.{EnrichedTelemetryEvent, WindowType}
+import cityrover.telemetry.EnrichedTelemetryEvent
 import cityrover.util.AppConfig
 
 
 /** Consumes enriched telemetry from the Kafka enriched topic and parses
   * it into `EnrichedTelemetryEvent`.
   *
-  * Offset commits are intentionally NOT performed here. `Main` commits
-  * the enriched-topic offset only after the Cassandra write succeeds —
-  * that's the at-least-once contract. Committing here would lose writes
-  * on crash.
+  * **Single-window design** — one `EnrichedTelemetryEvent` shape
+  * (the raw spatial snapshot + the `SpatialWindowFeatures` + the
+  * `PhysioWindowFeatures` + the metadata). No `oneof features` — no
+  * `WindowType` — no four-window (`5s`/`30s`/`1m`/`5m`) dispatch.
   *
-  * Validation happens inline at parse time: a message where `windowType`
-  * and the populated `oneof features` variant disagree (or where the
-  * oneof is empty, or `roverId` is empty) is rejected with a clear
-  * exception. The failure propagates through the stream and fails the
-  * pipeline — which is the right behavior for a malformed message. If
-  * we'd rather skip-and-count, replace the `throw` with a `None` and
-  * `collectSome`.
+  * **Offset commits** are intentionally NOT performed here. `Main`
+  * commits the enriched-topic offset only after the Cassandra write
+  * succeeds — that's the at-least-once contract. Committing here would
+  * lose writes on crash.
   *
-  * Timing context:
+  * **Validation** happens inline at parse time: a message where the
+  * `athleteId` is empty, the `windowEndTs` is non-positive, or the
+  * `spatial` / `physio` are missing is rejected with a clear exception.
+  * The failure propagates through the stream and fails the pipeline —
+  * which is the right behavior for a malformed message. If we'd rather
+  * skip-and-count, replace the `throw` with a `None` and `collectSome`.
+  *
+  * **Timing context**:
   *   - `t1Ms`   : Kafka broker timestamp (ms). May be -1 if the broker
   *                doesn't set one; metrics needing it are skipped.
   *   - `tSrcMs` : wall clock at the source boundary (ms), captured
@@ -58,11 +62,15 @@ object Consumer:
     * (after the Cassandra write) — see `CassandraSink.write`.
     *
     * `t1Ms` and `tSrcMs` are captured here so `Main` can record
-    * `kafka_to_zio_ms` (broker → parse) and `latency_ms` (broker →
+    * `kafka_to_writer_ms` (broker → parse) and `latency_ms` (broker →
     * Cassandra completion). This mirrors the transform job's
     * `StampedEvent` pattern — a small wrapper in an untyped tuple
     * because the writer's pipeline is a single `mapZIO` and doesn't
     * need a full case class.
+    *
+    * The enriched topic is `athlete-telemetry-enriched` (the transform
+    * job's `enrichedTopic`) — the records are keyed by `athleteId`
+    * (the session ID — `s1_walk` etc.).
     */
   def streamWithOffsets(
     config: AppConfig
@@ -106,33 +114,17 @@ object Consumer:
             s"Failed to parse EnrichedTelemetryEvent (${bytes.length} bytes)", e
           )
 
-    if proto.roverId.isEmpty then
-      throw malformed(proto, "roverId is empty")
+    if proto.athleteId.isEmpty then
+      throw malformed(proto, "athleteId is empty")
 
-    val matches: Boolean =
-      proto.features match
+    if proto.windowEndTs <= 0L then
+      throw malformed(proto, s"windowEndTs is non-positive (${proto.windowEndTs})")
 
-        case EnrichedTelemetryEvent.Features.W5S(_)  =>
-          proto.windowType == WindowType.WINDOW_5S
+    if proto.spatial.isEmpty then
+      throw malformed(proto, "spatial features are missing")
 
-        case EnrichedTelemetryEvent.Features.W30S(_) =>
-          proto.windowType == WindowType.WINDOW_30S
-
-        case EnrichedTelemetryEvent.Features.W1M(_)  =>
-          proto.windowType == WindowType.WINDOW_1M
-
-        case EnrichedTelemetryEvent.Features.W5M(_)  =>
-          proto.windowType == WindowType.WINDOW_5M
-
-        case EnrichedTelemetryEvent.Features.Empty   =>
-          false
-
-    if !matches then
-      throw malformed(
-        proto,
-        s"windowType=${proto.windowType} " +
-          s"disagrees with features=${proto.features.getClass.getSimpleName}"
-      )
+    if proto.physio.isEmpty then
+      throw malformed(proto, "physio features are missing")
 
     proto
 
@@ -142,5 +134,5 @@ object Consumer:
   ): IllegalArgumentException =
     new IllegalArgumentException(
       s"Malformed EnrichedTelemetryEvent: $reason " +
-      s"(roverId='${proto.roverId}', windowEndTs=${proto.windowEndTs})"
+      s"(athleteId='${proto.athleteId}', windowEndTs=${proto.windowEndTs})"
     )
