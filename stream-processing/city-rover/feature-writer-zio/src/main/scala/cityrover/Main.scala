@@ -77,10 +77,10 @@ object Main extends ZIOAppDefault:
     *                       `sink.write` returns).
     *
     * The metrics:
-    *   - `kafka_to_zio_ms`    = `tSrcMs − t1Ms`       (the broker → the parse).
+    *   - `kafka_to_zio_ms`    = `tSrcMs − t1Ms`          (the broker → the parse).
     *   - `queue_ms`           = `tWriteStartMs − tSrcMs` (the parse → the sink start).
-    *   - `cassandra_write_ms` = `t2Ms − tWriteStartMs` (the sink start → the completion).
-    *   - `latency_ms`         = `t2Ms − t1Ms`         (the broker → the completion).
+    *   - `cassandra_write_ms` = `t2Ms − tWriteStartMs`   (the sink start → the completion).
+    *   - `latency_ms`         = `t2Ms − t1Ms`            (the broker → the completion).
     */
   private def pipeline(
     config: AppConfig,
@@ -185,13 +185,13 @@ object Main extends ZIOAppDefault:
       consumerSettings = KafkaConsumer.settings(config)
       _ <- ZIO.scoped {
         for
-          session <- CassandraSession.runtime.build.map(_.get[CqlSession])
-          sink    = new CassandraSink(session, config.cassandra)
-          _       <- pipeline(config, sink, metrics)
-                       .runDrain
-                       .provideSomeLayer(
-                         ZLayer.scoped(Consumer.make(consumerSettings))
-                       )
+          session  <- CassandraSession.runtime.build.map(_.get[CqlSession])
+          sink      = new CassandraSink(session, config.cassandra)
+          _        <- pipeline(config, sink, metrics)
+                        .runDrain
+                        .provideSomeLayer(
+                          ZLayer.scoped(Consumer.make(consumerSettings))
+                        )
         yield ()
       }
 

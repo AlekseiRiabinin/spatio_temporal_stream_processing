@@ -217,18 +217,17 @@ object Main extends ZIOAppDefault:
       lastSnapshotAt <- Ref.make(0L)
       eventCount     <- Ref.make(0L)
 
+      lastStateLogAt <- Ref.make(0L)
+
       _ <- substream
              .mapAccum(initialState)((state, input) => stepAthlete(state, input, config))
              .mapChunksZIO(chunk =>
-                processChunk(
-                  athleteId,
-                  chunk,
-                  config,
-                  metrics,
-                  coordinator,
-                  lastSnapshotAt,
-                  eventCount
-                )
+               processChunk(
+                 athleteId, chunk, config, metrics,
+                 coordinator, lastSnapshotAt, eventCount
+               ).timed.flatMap { result =>
+                 logState(athleteId, chunk, result._1, lastStateLogAt).as(result._2)
+               }
              )
              .runDrain
     yield ()
@@ -393,6 +392,36 @@ object Main extends ZIOAppDefault:
          else "starting fresh")
     )
 
+  /** Temporary diagnostic: at most one line per athlete every 5 s. */
+  private def logState(
+    athleteId: String,
+    chunk: Chunk[StepOutput],
+    chunkTime: Duration,
+    lastLogAt: Ref[Long]
+  ): UIO[Unit] =
+    ZIO.foreachDiscard(chunk.lastOption) { last =>
+      for
+        now  <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
+        prev <- lastLogAt.get
+        _ <- ZIO.when(now - prev >= 5000L) {
+          val s = last.state
+          val input = last.input match
+            case SpatialInput(e, _, _, _) => s"spatial ts=${e.ts}"
+            case PhysioInput(e, _, _, _)  => s"physio ts=${e.ts}"
+          val transformMs = chunk.map(x => x.tDone - x.tStart).sum
+          val fired       = chunk.map(_.fired.size).sum
+
+          lastLogAt.set(now) *> ZIO.logInfo(
+            s"STATE $athleteId $input chunk=${chunk.size} " +
+              s"chunkMs=${chunkTime.toMillis} transformMs=$transformMs fired=$fired " +
+              s"spatialWindows=${s.spatialAccs.size} physioWindows=${s.physioAccs.size} " +
+              s"joinBuffer=${s.joinBuffer.size} " +
+              s"spatialWm=${s.spatialWatermarks} physioWm=${s.physioWatermarks}"
+          )
+        }
+      yield ()
+    }
+
   /** Snapshot if the policy says it's due for this athlete.
     *
     * Called after each chunk's produce+commit. The `state` is the
@@ -427,19 +456,21 @@ object Main extends ZIOAppDefault:
 
       _ <- ZIO.when((now - last) >= intervalMs) {
         for
-          count   <- eventCount.get
-          size    <- WindowStateCodec.sizeOf(state)     // ← only when snapshotting
-          rate     = count.toDouble / math.max(1L, now - last) * 1000.0
+          count     <- eventCount.get
+          sized     <- WindowStateCodec.sizeOf(state).timed
+          size       = sized._2
+          rate       = count.toDouble / math.max(1L, now - last) * 1000.0
           realIntervalMs <- coordinator.nextInterval(athleteId, size, rate).map(_.toMillis)
           _ <- ZIO.when((now - last) >= realIntervalMs) {
             for
               offsets <- coordinator.currentOffsets(athleteId)
-              _       <- coordinator.snapshot(athleteId, state, offsets)
+              saved   <- coordinator.snapshot(athleteId, state, offsets).timed
               _       <- lastSnapshotAt.set(now)
               _       <- eventCount.set(0L)
               _       <- ZIO.logInfo(
                 s"Athlete $athleteId: snapshot taken " +
-                  s"(state=$size bytes, rate=$rate ev/s)"
+                  s"(state=$size bytes, rate=$rate ev/s, " +
+                  s"sizeOfMs=${sized._1.toMillis}, saveMs=${saved._1.toMillis})"
               )
             yield ()
           }
