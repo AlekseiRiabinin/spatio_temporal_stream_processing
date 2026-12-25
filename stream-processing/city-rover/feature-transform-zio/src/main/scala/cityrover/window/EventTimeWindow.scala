@@ -270,57 +270,30 @@ object EventTimeWindow:
       yield math.min(sWm, pWm)
 
     joinWm.foreach { jwm =>
-      val candidateKeys: Set[(String, Long)] =
-        spatialAccs.keysIterator.filter(_._1 == athleteId).toSet ++
-          physioAccs.keysIterator.filter(_._1 == athleteId).toSet ++
-            joinBuffer.keysIterator.filter(_._1 == athleteId).toSet
+      // Windows of this athlete that both streams have passed, oldest first
+      val ripe = (spatialAccs.keysIterator ++ physioAccs.keysIterator)
+        .filter(key => key._1 == athleteId && key._2 <= jwm)
+        .toSet
+        .toVector
+        .sortBy(_._2)
 
-      candidateKeys.foreach { key =>
+      ripe.foreach { key =>
         val windowEnd = key._2
-        if jwm >= windowEnd then
-          val spatialAcc = remainingSpatial.get(key)
-          val physioAcc  = remainingPhysio.get(key)
 
-          (spatialAcc, physioAcc) match
-            case (Some(sAcc), Some(pAcc)) if sAcc.lastEvent.isDefined =>
-              // Both sides present — fire.
-              val lastSpatialEvent = sAcc.lastEvent.get   // safe: guarded by isDefined
-              val envelope = envelopeFor(lastSpatialEvent, windowEnd)
-              val spatial = WindowAggregator.resultSpatial(sAcc, windowEnd)
-              val physio  = WindowAggregator.resultPhysio(pAcc, windowEnd)
-
+        (spatialAccs.get(key), physioAccs.get(key)) match
+          case (Some(sAcc), Some(pAcc)) =>
+            sAcc.lastEvent.foreach { lastEvent =>
               fired += EnrichedAthleteEvent(
-                envelope = envelope,
-                spatial  = spatial,
-                physio   = physio
+                envelope = envelopeFor(lastEvent, windowEnd),
+                spatial  = WindowAggregator.resultSpatial(sAcc, windowEnd),
+                physio   = WindowAggregator.resultPhysio(pAcc, windowEnd)
               )
+            }
+          case _ => () // half window: discard without aggregating
 
-              remainingSpatial = remainingSpatial - key
-              remainingPhysio  = remainingPhysio  - key
-              remainingBuffer  = remainingBuffer  - key
-
-            case (Some(sAcc), None) if sAcc.lastEvent.isDefined =>
-              // Spatial is ready, physio isn't. Buffer the spatial side.
-              val lastEvent = sAcc.lastEvent.get   // safe: guarded by isDefined
-              val envelope  = envelopeFor(lastEvent, windowEnd)
-              val spatial  = WindowAggregator.resultSpatial(sAcc, windowEnd)
-              remainingBuffer = remainingBuffer.updated(
-                key,
-                JoinBufferEntry.WaitingForPhysio(envelope, spatial)
-              )
-
-            case (None, Some(pAcc)) =>
-              // Physio is ready, spatial isn't. Buffer the physio side.
-              val physio = WindowAggregator.resultPhysio(pAcc, windowEnd)
-              remainingBuffer = remainingBuffer.updated(
-                key,
-                JoinBufferEntry.WaitingForSpatial(physio)
-              )
-
-            case _ =>
-              // Neither side present (or spatial present but empty) —
-              // defensive: drop the stale key from the buffer if it's there.
-              remainingBuffer = remainingBuffer - key
+        remainingSpatial = remainingSpatial - key
+        remainingPhysio  = remainingPhysio - key
+        remainingBuffer  = remainingBuffer - key
       }
     }
 

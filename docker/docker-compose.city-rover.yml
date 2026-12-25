@@ -469,6 +469,8 @@ services:
       KAFKA_PHYSIO_TOPIC: physio-telemetry-protobuf
       KAFKA_ENRICHED_TOPIC: athlete-telemetry-enriched
       KAFKA_GROUP_ID: feature-transform-zio
+      KAFKA_CONSUMER_OFFSET_RESET: earliest
+      ALIGNMENT_T0_MS: ${ALIGNMENT_T0_MS:-}
       # ... checkpoint env vars (below) ...
       CHECKPOINT_ENDPOINT: http://minio:9002
       CHECKPOINT_ACCESS_KEY: minioadmin
@@ -556,6 +558,15 @@ networks:
 
 
 # http://localhost:9095 -> Promethues UI
+
+# 1. First, a clean run (creates .alignment_t0)
+# ./start-pipeline-athletes-zio.sh
+
+# 2. After some snapshots appear, simulate a crash
+# docker compose -f docker/docker-compose.city-rover.yml kill feature-transform-zio
+
+# 3. Restart with the same T0, topics and checkpoints
+# KEEP_T0=1 ./start-pipeline-athletes-zio.sh
 
 ####################################
 # ./start-pipeline-athletes-zio.sh

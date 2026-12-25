@@ -273,6 +273,16 @@ deploy_connector "$PHYSIO_PROTOBUF_CONNECTOR_NAME" "$PHYSIO_PROTOBUF_CONNECTOR_C
 # 3. Start the rover simulator (spatial data generator)
 # ============================================================
 
+# Time-base anchor (T0). KEEP_T0=1 reuses the saved value.
+T0_FILE=".alignment_t0"
+
+if [ "${KEEP_T0:-0}" != "1" ] || [ ! -s "$T0_FILE" ]; then
+    date +%s%3N > "$T0_FILE"
+fi
+
+export ALIGNMENT_T0_MS="$(cat "$T0_FILE")"
+echo "ALIGNMENT_T0_MS=$ALIGNMENT_T0_MS"
+
 echo ""
 echo "3. Starting rover-simulator..."
 ./run-rover-simulator.sh

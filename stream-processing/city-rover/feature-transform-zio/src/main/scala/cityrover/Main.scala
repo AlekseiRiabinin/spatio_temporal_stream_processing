@@ -560,7 +560,9 @@ object Main extends ZIOAppDefault:
       consumerSettings = KafkaConsumer.settings(config)
       producerSettings = KafkaProducer.settings(config)
 
-      t0Ref <- Ref.make(Option.empty[Long])
+      fixedT0 <- System.env("ALIGNMENT_T0_MS").map(_.flatMap(_.toLongOption))
+      t0Ref   <- Ref.make(fixedT0)
+
       spatialAligner = new SpatialAligner(t0Ref)
       physioAligner  = new PhysioAligner(t0Ref, config.alignment.sessionOffsets)
 
