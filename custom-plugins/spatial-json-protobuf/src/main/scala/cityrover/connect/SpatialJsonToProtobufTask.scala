@@ -23,24 +23,16 @@ import scala.jdk.CollectionConverters.*
   *
   * The mirror of the physio plugin's `PhysioJsonToProtobufTask`.
   *
-  * The `put(Collection[SinkRecord])` receives the records from the
-  * input topic (the simulator's output), parses each JSON with
-  * `JsonToSpatialTelemetry.parse`, maps the simulator's `rover-N` to
-  * one of the 19 Wrist PPG session IDs (inside `parse`), encodes the
-  * `SpatialData` with `SpatialTelemetryProtobufEncoder.encode`, and
-  * produces the protobuf bytes to the output topic.
+  * **Mapping:** `JsonToSpatialTelemetry.parse` maps `rover-1`..`rover-19`
+  * one-to-one onto the 19 Wrist PPG session IDs.
   *
-  * **Keying:** the produced record is ALWAYS keyed by
-  * `data.roverId` — which, after `JsonToSpatialTelemetry`'s
-  * `mapRoverToSession`, is one of the 19 session IDs
-  * (`s1_high_resistance_bike`, `s1_walk`, ...), NOT the simulator's
-  * `rover-N` and NOT the incoming `record.key()`. The simulator's
-  * Kafka key is its `roverId` (e.g. `"rover-1"`), which is not the
-  * join key — keying by it would break the transform job's keyed
-  * stream–stream join, which requires both the spatial and physio
-  * streams to be co-partitioned by `athleteId` (the session ID). The
-  * physio plugin applies the same keying (key by the mapped
-  * `athleteId`, not by `record.key()`).
+  * **Filtering:** records that still carry a `rover-N` ID after parsing
+  * (e.g. `rover-20` and above) have no session and are NOT forwarded.
+  * The simulator can therefore keep running more than 19 rovers.
+  *
+  * **Keying:** forwarded records are keyed by `data.roverId` (the
+  * session ID), not by the incoming `record.key()`, so that the spatial
+  * and physio streams share the same join key.
   */
 final class SpatialJsonToProtobufTask extends SinkTask {
 
@@ -111,22 +103,19 @@ final class SpatialJsonToProtobufTask extends SinkTask {
           )
       }
 
-      val protobufBytes =
-        SpatialTelemetryProtobufEncoder.encode(data)
+      // Unmapped rovers (rover-20 and above) are not forwarded
+      if (!data.roverId.startsWith("rover-")) {
+        val protobufBytes =
+          SpatialTelemetryProtobufEncoder.encode(data)
 
-      // Always key by roverId — after JsonToSpatialTelemetry's
-      // mapRoverToSession, this is one of the 19 Wrist PPG session
-      // IDs (not the simulator's rover-N, and not record.key()).
-      val key: String = data.roverId
-
-      val producerRecord =
-        new ProducerRecord[String, Array[Byte]](
-          outputTopic,
-          key,
-          protobufBytes
+        producer.send(
+          new ProducerRecord[String, Array[Byte]](
+            outputTopic,
+            data.roverId,
+            protobufBytes
+          )
         )
-
-      producer.send(producerRecord)
+      }
     }
 
     producer.flush()

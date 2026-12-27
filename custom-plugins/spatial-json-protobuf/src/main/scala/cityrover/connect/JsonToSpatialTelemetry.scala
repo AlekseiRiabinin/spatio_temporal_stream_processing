@@ -79,24 +79,17 @@ object JsonToSpatialTelemetry:
     "s9_walk"
   )
 
-  /** Map `rover-N` → one of the 19 session IDs (round-robin / modulo).
+  /** Map `rover-1`..`rover-19` one-to-one onto the 19 session IDs.
     *
-    *   rover-1  → sessionIds(0) = s1_high_resistance_bike
-    *   rover-2  → sessionIds(1) = s1_low_resistance_bike
-    *   ...
-    *   rover-19 → sessionIds(18) = s9_walk
-    *   rover-20 → sessionIds(0)  = s1_high_resistance_bike   (wraps)
-    *
-    * A `roverId` that does not match the `rover-N` pattern (e.g. an
-    * already-mapped session ID passed through a second time, or a
-    * malformed value) is returned unchanged — the parser does not
-    * throw; the mapping is idempotent on session IDs.
+    * Any other value (including `rover-20` and above) is returned
+    * unchanged. `SpatialJsonToProtobufTask` drops records whose ID
+    * still starts with `rover-`.
     */
   private def mapRoverToSession(roverId: String): String =
     val n = Try(roverId.stripPrefix("rover-").toInt).toOption
 
     n match
-      case Some(i) if i >= 1 =>
+      case Some(i) if i >= 1 && i <= sessionIds.length =>
         sessionIds(Math.floorMod(i - 1, sessionIds.length))
       case _ =>
         // Not a "rover-N" value — pass through unchanged (e.g. it is

@@ -262,6 +262,34 @@ echo "2d. Retiring legacy spatial connector (json-to-protobuf-telemetry)..."
 
 delete_connector_if_exists "json-to-protobuf-telemetry"
 
+# Time-base anchor (T0) and physio replay schedule
+#   default:    new T0, replay_at is rewritten (clean run)
+#   KEEP_T0=1:  reuse the saved T0 (recovery test)
+T0_FILE=".alignment_t0"
+
+if [ "${KEEP_T0:-0}" != "1" ] || [ ! -s "$T0_FILE" ]; then
+    T0_MS=$(( $(date +%s%3N) + 180000 ))   # 3 minutes ahead
+
+    echo "Scheduling physio replay (this updates 1.7M rows)..."
+    docker exec -i postgis-real-deal \
+        psql -U cre_user -d cre_db -v ON_ERROR_STOP=1 <<SQL
+UPDATE public.athlete_telemetry
+SET replay_at = date_trunc('milliseconds',
+    to_timestamp($T0_MS / 1000.0) + time_sec * interval '1 second');
+VACUUM ANALYZE public.athlete_telemetry;
+SQL
+
+    if [ "$(date +%s%3N)" -ge "$T0_MS" ]; then
+        echo "ERROR: the update took over 3 minutes; increase the lead time."
+        exit 1
+    fi
+
+    echo "$T0_MS" > "$T0_FILE"
+fi
+
+export ALIGNMENT_T0_MS="$(cat "$T0_FILE")"
+echo "ALIGNMENT_T0_MS=$ALIGNMENT_T0_MS"
+
 echo ""
 echo "2e. Deploying Kafka Connect connectors..."
 
@@ -272,16 +300,6 @@ deploy_connector "$PHYSIO_PROTOBUF_CONNECTOR_NAME" "$PHYSIO_PROTOBUF_CONNECTOR_C
 # ============================================================
 # 3. Start the rover simulator (spatial data generator)
 # ============================================================
-
-# Time-base anchor (T0). KEEP_T0=1 reuses the saved value.
-T0_FILE=".alignment_t0"
-
-if [ "${KEEP_T0:-0}" != "1" ] || [ ! -s "$T0_FILE" ]; then
-    date +%s%3N > "$T0_FILE"
-fi
-
-export ALIGNMENT_T0_MS="$(cat "$T0_FILE")"
-echo "ALIGNMENT_T0_MS=$ALIGNMENT_T0_MS"
 
 echo ""
 echo "3. Starting rover-simulator..."

@@ -218,19 +218,21 @@ object WindowAggregator:
     acc: PhysioAccumulator,
     windowEndTs: Long
   ): PhysioWindowPayload =
-    val motionArtifactThreshold = 0.3   // m/s²
+    val motionThreshold = 3.0 // m/s² from the window mean; tune on data
 
-    val heartRateAvg = computeHeartRate(acc.rPeakTimestamps)
-    val hrvRmssd     = computeRmssd(acc.rPeakTimestamps)
-    val ppgQuality   = computePpgQuality(acc.ppgSamples, acc.ecgSamples)
+    val (heartRateAvg, hrvRmssd) = computeHeart(acc.rPeakTimestamps)
+    val ppgQuality = computePpgQuality(
+      acc.ppgSamples,
+      if heartRateAvg > 0 then 60000.0 / heartRateAvg else 0.0
+    )
+
+    val mags = acc.accelMagnitudes
+    val meanMag = if mags.nonEmpty then mags.sum / mags.size else 0.0
+    val deviations = mags.map(m => math.abs(m - meanMag))
     val motionIntensity =
-      if acc.accelMagnitudes.nonEmpty then
-        acc.accelMagnitudes.sum / acc.accelMagnitudes.size
-      else 0.0
+      if mags.nonEmpty then deviations.sum / mags.size else 0.0
     val motionArtifactRatio =
-      if acc.accelMagnitudes.nonEmpty then
-        acc.accelMagnitudes.count(_ > motionArtifactThreshold).toDouble /
-          acc.accelMagnitudes.size
+      if mags.nonEmpty then deviations.count(_ > motionThreshold).toDouble / mags.size
       else 0.0
 
     PhysioWindowPayload(
@@ -246,51 +248,36 @@ object WindowAggregator:
   // Physiological feature math
   // ============================================================
 
-  /** `heartRateAvg = 60000 / mean(RR interval)`, where RR intervals are
-    * the successive differences of R-peak timestamps (in ms).
-    *
-    * Returns 0.0 if fewer than 2 R-peaks (no valid RR interval) or if
-    * the mean RR is 0.
-    */
-  private def computeHeartRate(rPeaks: Vector[Long]): Double =
-    if rPeaks.size < 2 then 0.0
+  /** (heart rate, RMSSD), ignoring intervals >20% from the window median. */
+  private def computeHeart(rPeaks: Vector[Long]): (Double, Double) =
+    val peaks = rPeaks.distinct.sorted
+    val rr = peaks.zip(peaks.drop(1)).map { case (a, b) => (b - a).toDouble }
+    if rr.isEmpty then (0.0, 0.0)
     else
-      val rrIntervals = rPeaks.zip(rPeaks.tail).map { case (a, b) => (b - a).toDouble }
-      val meanRR = rrIntervals.sum / rrIntervals.size
-      if meanRR > 0.0 then 60000.0 / meanRR else 0.0
+      val median = rr.sorted.apply(rr.size / 2)
+      def valid(x: Double) = math.abs(x - median) <= 0.2 * median
 
-  /** `hrvRmssd = sqrt(mean(diff(RR)²))`, where RR is the successive
-    * differences of R-peak timestamps.
-    *
-    * Returns 0.0 if fewer than 3 R-peaks (no second-order difference).
-    */
-  private def computeRmssd(rPeaks: Vector[Long]): Double =
-    if rPeaks.size < 3 then 0.0
+      val good = rr.filter(valid)
+      val hr = if good.nonEmpty then 60000.0 / (good.sum / good.size) else 0.0
+
+      // differences only between intervals that were originally adjacent
+      val diffs = rr.zip(rr.drop(1)).collect {
+        case (a, b) if valid(a) && valid(b) => b - a
+      }
+      val rmssd =
+        if diffs.nonEmpty then math.sqrt(diffs.map(d => d * d).sum / diffs.size)
+        else 0.0
+      (hr, rmssd)
+
+  /** PPG periodicity: autocorrelation at a lag of one heartbeat, in [0, 1]. */
+  private def computePpgQuality(ppg: Vector[Double], meanRrMs: Double): Double =
+    val lag = math.round(meanRrMs * 256.0 / 1000.0).toInt
+    if lag < 1 || ppg.size <= lag then 0.0
     else
-      val rrIntervals = rPeaks.zip(rPeaks.tail).map { case (a, b) => (b - a).toDouble }
-      val rrDiffs     = rrIntervals.zip(rrIntervals.tail).map { case (a, b) => b - a }
-      val meanSquared = rrDiffs.map(d => d * d).sum / rrDiffs.size
-      math.sqrt(meanSquared)
-
-  /** Pearson correlation between PPG and ECG, clamped to [0, 1].
-    *
-    * Returns 0.0 if the two vectors differ in length, have fewer than
-    * 2 samples, or either has zero variance.
-    */
-  private def computePpgQuality(ppg: Vector[Double], ecg: Vector[Double]): Double =
-    if ppg.size != ecg.size || ppg.size < 2 then 0.0
-    else
-      val n = ppg.size.toDouble
-      val meanPpg = ppg.sum / n
-      val meanEcg = ecg.sum / n
-
-      val cov =
-        ppg.zip(ecg).map { case (p, e) => (p - meanPpg) * (e - meanEcg) }.sum / n
-      val varPpg =
-        ppg.map(p => (p - meanPpg) * (p - meanPpg)).sum / n
-      val varEcg =
-        ecg.map(e => (e - meanEcg) * (e - meanEcg)).sum / n
-
-      val denom = math.sqrt(varPpg * varEcg)
+      val mean = ppg.sum / ppg.size
+      val x = ppg.map(_ - mean)
+      val a = x.dropRight(lag)
+      val b = x.drop(lag)
+      val denom = math.sqrt(a.map(v => v * v).sum * b.map(v => v * v).sum)
       if denom == 0.0 then 0.0
-      else math.max(0.0, math.min(1.0, cov / denom))
+      else math.max(0.0, math.min(1.0, a.zip(b).map((p, q) => p * q).sum / denom))

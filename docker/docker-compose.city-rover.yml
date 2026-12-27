@@ -558,6 +558,7 @@ networks:
 
 
 # http://localhost:9095 -> Promethues UI
+# http://localhost:9002 -> MinIO
 
 # 1. First, a clean run (creates .alignment_t0)
 # ./start-pipeline-athletes-zio.sh
@@ -567,6 +568,16 @@ networks:
 
 # 3. Restart with the same T0, topics and checkpoints
 # KEEP_T0=1 ./start-pipeline-athletes-zio.sh
+
+
+# Updating Kafka-connect plugins
+
+# cp custom-plugins/spatial-json-protobuf/target/scala-3.3.8/spatial-json-protobuf-connect-assembly-0.1.0.jar \
+#    connect-plugins/spatial-json-protobuf/
+
+# cp custom-plugins/physio-json-protobuf/target/scala-3.3.8/physio-json-protobuf-connect-assembly-0.1.0.jar \
+#    connect-plugins/physio-json-protobuf/
+
 
 ####################################
 # ./start-pipeline-athletes-zio.sh
