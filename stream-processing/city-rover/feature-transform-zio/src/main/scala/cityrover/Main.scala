@@ -415,7 +415,6 @@ object Main extends ZIOAppDefault:
             s"STATE $athleteId $input chunk=${chunk.size} " +
               s"chunkMs=${chunkTime.toMillis} transformMs=$transformMs fired=$fired " +
               s"spatialWindows=${s.spatialAccs.size} physioWindows=${s.physioAccs.size} " +
-              s"joinBuffer=${s.joinBuffer.size} " +
               s"spatialWm=${s.spatialWatermarks} physioWm=${s.physioWatermarks}"
           )
         }
@@ -561,6 +560,10 @@ object Main extends ZIOAppDefault:
       producerSettings = KafkaProducer.settings(config)
 
       fixedT0 <- System.env("ALIGNMENT_T0_MS").map(_.flatMap(_.toLongOption))
+
+      _ <- ZIO.fail(new IllegalStateException("ALIGNMENT_T0_MS is missing or invalid"))
+              .when(fixedT0.isEmpty)      
+
       t0Ref   <- Ref.make(fixedT0)
 
       spatialAligner = new SpatialAligner(t0Ref)

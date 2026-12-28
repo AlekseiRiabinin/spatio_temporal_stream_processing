@@ -20,7 +20,6 @@ CREATE TABLE IF NOT EXISTS public.athlete_telemetry (
     wrist_mag_x                              REAL,
     wrist_mag_y                              REAL,
     wrist_mag_z                              REAL,
-    replay_at                                TIMESTAMPTZ                -- replay schedule, set before each clean run
 );
 
 -- For a table that was created without replay_at
@@ -30,21 +29,6 @@ ALTER TABLE public.athlete_telemetry
 -- Used by the JDBC connector (timestamp+incrementing mode)
 CREATE INDEX IF NOT EXISTS athlete_replay_idx
     ON public.athlete_telemetry (replay_at, id);
-
-
--- Run with auto-commit on, after the data is loaded
-
-UPDATE public.athlete_telemetry
-SET replay_at = date_trunc('milliseconds', now() + interval '8 minutes')
-                + time_sec * interval '1 second';
-
-VACUUM ANALYZE public.athlete_telemetry;
-
--- Save this value to .alignment_t0
-SELECT round(extract(epoch FROM replay_at - time_sec * interval '1 second') * 1000)::bigint AS t0_ms
-FROM public.athlete_telemetry
-LIMIT 1;
-
 
 
 -- Cassandra

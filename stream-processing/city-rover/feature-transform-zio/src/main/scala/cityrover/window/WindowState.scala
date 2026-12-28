@@ -1,86 +1,44 @@
 package cityrover.window
 
 
-/** The complete state of the two-stream window machine.
+/** The state of the two-stream window machine.
   *
-  * One `WindowState` per pipeline instance (or per fiber, if the pipeline
-  * uses `groupByKey` for fiber-per-key). It holds everything the window
-  * state machine needs to process events and fire windows:
+  * With `groupByKey`, each athlete's fiber holds its own `WindowState`.
   *
-  *   - `spatialAccs`: one `SpatialAccumulator` per `(athleteId, windowEnd)`
-  *     for the spatial stream. Constant-sized per entry (running sums +
-  *     previous-value Options + last event reference).
+  *   - `spatialAccs`: one `SpatialAccumulator` per `(athleteId, windowEnd)`.
+  *     Small and roughly constant in size.
   *
-  *   - `physioAccs`: one `PhysioAccumulator` per `(athleteId, windowEnd)`
-  *     for the physiological stream. Dominated by the raw-sample vectors
-  *     (~30 KB per entry at 5s × 256 Hz). This is the largest state
-  *     component and the primary signal for the adaptive checkpointing
-  *     policy.
+  *   - `physioAccs`: one `PhysioAccumulator` per `(athleteId, windowEnd)`.
+  *     Holds raw samples (about 30 KB for a full 5 s window at 256 Hz),
+  *     so it dominates the state size.
   *
-  *   - `joinBuffer`: one `JoinBufferEntry` per `(athleteId, windowEnd)`
-  *     where one stream's window has fired but the other's hasn't. Holds
-  *     whichever side arrived first until the other side completes the
-  *     pair. Size is a function of the **latency difference** between
-  *     the two streams, not their rate difference.
+  *   - `spatialWatermarks`, `physioWatermarks`: one watermark per stream.
   *
-  *   - `spatialWatermarks`: per-athlete watermark for the spatial stream.
-  *     Advanced on every spatial event; determines when a spatial
-  *     accumulator's window is ready to fire.
+  * **Firing:** the join watermark is `min(spatialWm, physioWm)`. Each side
+  * stays in its accumulator map until the join watermark reaches the window
+  * end. The window then fires if both sides are present; otherwise the
+  * half window is discarded.
   *
-  *   - `physioWatermarks`: per-athlete watermark for the physiological
-  *     stream. Advanced on every physio event.
+  * **Checkpoint state:** the serialized `WindowState` is what the checkpoint
+  * coordinator snapshots. Its size depends mainly on the number of open
+  * physio windows.
   *
-  * **Join watermark:** the window state machine uses
-  * `min(spatialWatermark(athleteId), physioWatermark(athleteId))` as the
-  * join watermark. A window fires only when the join watermark crosses
-  * its end — i.e., both streams have advanced past the window. The join
-  * buffer holds the first-arriving side until the second side is ready.
-  *
-  * **Checkpoint state:** the serialized `WindowState` is what the
-  * transform job's checkpoint coordinator snapshots. Its size is:
-  *
-  *   + |spatialAccs| × ~200 bytes
-  *   + |physioAccs| × ~30 KB
-  *   + |joinBuffer| × ~250 bytes
-  *   + |spatialWatermarks| × ~16 bytes
-  *   + |physioWatermarks| × ~16 bytes
-  *
-  * For 18 sessions and ~2 in-flight windows per session, that's
-  * ~1 MB per pipeline instance, dominated by the physio accumulators.
-  * The adaptive policy's "state size" signal reads the serialized size
-  * of this object.
-  *
-  * **Thread safety:** `WindowState` is an immutable case class. The
-  * `EventTimeWindow` state machine transforms it functionally
-  * (`stepSpatial` / `stepPhysio` return a new `WindowState`). No mutable
-  * state, no locks. If the pipeline uses `groupByKey` for fiber-per-key,
-  * each fiber holds its own `WindowState` — no sharing between fibers.
-  *
-  * @param spatialAccs       spatial accumulators, keyed by (athleteId, windowEnd)
-  * @param physioAccs        physio accumulators, keyed by (athleteId, windowEnd)
-  * @param joinBuffer        join-buffer entries, keyed by (athleteId, windowEnd)
-  * @param spatialWatermarks per-athlete spatial watermark
-  * @param physioWatermarks  per-athlete physio watermark
+  * The case class is immutable: `EventTimeWindow` returns a new value on
+  * every step.
   */
 final case class WindowState(
   spatialAccs: Map[(String, Long), SpatialAccumulator],
   physioAccs: Map[(String, Long), PhysioAccumulator],
-  joinBuffer: Map[(String, Long), JoinBufferEntry],
   spatialWatermarks: WatermarkState,
   physioWatermarks: WatermarkState
 )
 
 object WindowState:
 
-  /** Empty state, before any event is processed.
-    *
-    * All maps empty, both watermark states empty. The first event (spatial
-    * or physio) populates its corresponding accumulator and watermark.
-    */
+  /** Empty state, before any event is processed. */
   val empty: WindowState = WindowState(
     spatialAccs       = Map.empty,
     physioAccs        = Map.empty,
-    joinBuffer        = Map.empty,
     spatialWatermarks = WatermarkState.empty,
     physioWatermarks  = WatermarkState.empty
   )

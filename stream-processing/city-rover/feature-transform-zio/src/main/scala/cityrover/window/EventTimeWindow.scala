@@ -4,11 +4,9 @@ import zio.Chunk
 import scala.collection.mutable.ArrayBuffer
 
 import cityrover.model.{
-  SpatialWindowPayload,
   EnrichedAthleteEvent,
   FeatureEnvelope,
   PhysioEvent,
-  PhysioWindowPayload,
   SpatialEvent
 }
 import cityrover.util.WindowConfig
@@ -16,34 +14,22 @@ import cityrover.util.WindowConfig
 
 /** Two-stream event-time window state machine.
   *
-  * Consumes events from two streams (spatial and physiological), joins
-  * them by `(athleteId, windowEnd)` over a single tumbling event-time
-  * window, and produces one `EnrichedAthleteEvent` per completed window.
+  * Joins spatial and physio events by `(athleteId, windowEnd)` over a
+  * tumbling event-time window and produces one `EnrichedAthleteEvent`
+  * per complete window.
   *
-  * The state machine is a pure fold: `stepSpatial` and `stepPhysio` each
-  * take the current `WindowState` and one event, and return the new state
-  * plus any windows that fired. The caller wires both into a merged
-  * stream and runs `ZStream.mapAccum` over it.
+  * `stepSpatial`, `stepPhysio` and `tickIdle` take the current
+  * `WindowState` and return the new state plus any windows that fired.
   *
-  * **Window boundary.** A window for `(athleteId, windowEnd)` is opened
-  * when the first event (spatial or physio) lands in it. The window's
-  * end is `windowEndFor(event.ts, config)`, aligned to epoch with the
-  * configured `sizeMs`.
+  * **Window boundary.** `[windowEnd - sizeMs, windowEnd)`, aligned to the
+  * Unix epoch.
   *
-  * **Firing rule.** A window fires when **both** of the following hold:
-  *   - the spatial accumulator for the key has data, AND
-  *   - the physio accumulator for the key has data, AND
-  *   - the **join watermark** `min(spatialWm(athleteId), physioWm(athleteId))`
-  *     has crossed `windowEnd`.
+  * **Firing rule.** When the join watermark
+  * `min(spatialWm(athleteId), physioWm(athleteId))` reaches `windowEnd`:
+  *   - both accumulators present: the window fires,
+  *   - only one present: the half window is discarded.
   *
-  * The join buffer holds whichever side arrived first until both
-  * conditions hold. If one stream is silent past `idlenessMs`, `tickIdle`
-  * drops the half-pair (it can't produce a complete enriched event).
-  *
-  * **Watermarks.** The two streams have independent per-athlete
-  * watermarks. Each `step*` advances its own watermark; the join
-  * watermark is derived as the min of the two. A window fires only when
-  * both streams have advanced past it.
+  * Until then, each side waits in its own accumulator map.
   */
 object EventTimeWindow:
 
@@ -51,9 +37,8 @@ object EventTimeWindow:
   // Step functions
   // ============================================================
 
-  /** One transition for the spatial stream: consume a spatial event,
-    * update the spatial accumulator + spatial watermark, and fire any
-    * windows whose join watermark has crossed.
+  /** Consume one spatial event: update its accumulator and watermark,
+    * then fire any windows that are ready.
     */
   def stepSpatial(
     state: WindowState,
@@ -63,7 +48,7 @@ object EventTimeWindow:
     envelopeFor: (SpatialEvent, Long) => FeatureEnvelope
   ): (WindowState, Chunk[EnrichedAthleteEvent]) =
     val athleteId = event.athleteId
-    val windowEnd = windowEndFor(event.ts, config)
+    val key = (athleteId, windowEndFor(event.ts, config))
 
     val spatialWmAfter =
       WatermarkTracker.advance(
@@ -74,18 +59,13 @@ object EventTimeWindow:
         nowWallClockMs
       )
 
-    val key = (athleteId, windowEnd)
-    val accBefore =
-      state.spatialAccs.get(key).getOrElse(SpatialAccumulator.empty)
-    val accAfter = WindowAggregator.addSpatial(accBefore, event)
+    val accBefore = state.spatialAccs.getOrElse(key, SpatialAccumulator.empty)
+    val accAfter  = WindowAggregator.addSpatial(accBefore, event)
 
-    val spatialAccsAfter = state.spatialAccs.updated(key, accAfter)
-
-    val (remainingSpatial, remainingPhysio, remainingBuffer, fired) =
+    val (remainingSpatial, remainingPhysio, fired) =
       fireWhenReady(
-        spatialAccs = spatialAccsAfter,
+        spatialAccs = state.spatialAccs.updated(key, accAfter),
         physioAccs  = state.physioAccs,
-        joinBuffer  = state.joinBuffer,
         spatialWm   = spatialWmAfter,
         physioWm    = state.physioWatermarks,
         athleteId   = athleteId,
@@ -96,18 +76,15 @@ object EventTimeWindow:
       state.copy(
         spatialAccs       = remainingSpatial,
         physioAccs        = remainingPhysio,
-        joinBuffer        = remainingBuffer,
         spatialWatermarks = spatialWmAfter
       ),
       Chunk.fromIterable(fired)
     )
 
-  /** One transition for the physiological stream: consume a physio
-    * event, update the physio accumulator + physio watermark, and fire
-    * any windows whose join watermark has crossed.
+  /** Consume one physio event: update its accumulator and watermark,
+    * then fire any windows that are ready.
     *
-    * The physio event's `ts` is assumed to be **already aligned to
-    * epoch-ms** by the `PhysioAligner` upstream.
+    * `event.ts` must already be aligned to epoch-ms by `PhysioAligner`.
     */
   def stepPhysio(
     state: WindowState,
@@ -117,7 +94,7 @@ object EventTimeWindow:
     envelopeFor: (SpatialEvent, Long) => FeatureEnvelope
   ): (WindowState, Chunk[EnrichedAthleteEvent]) =
     val athleteId = event.athleteId
-    val windowEnd = windowEndFor(event.ts, config)
+    val key = (athleteId, windowEndFor(event.ts, config))
 
     val physioWmAfter =
       WatermarkTracker.advance(
@@ -128,18 +105,13 @@ object EventTimeWindow:
         nowWallClockMs
       )
 
-    val key = (athleteId, windowEnd)
-    val accBefore =
-      state.physioAccs.get(key).getOrElse(PhysioAccumulator.empty)
-    val accAfter = WindowAggregator.addPhysio(accBefore, event)
+    val accBefore = state.physioAccs.getOrElse(key, PhysioAccumulator.empty)
+    val accAfter  = WindowAggregator.addPhysio(accBefore, event)
 
-    val physioAccsAfter = state.physioAccs.updated(key, accAfter)
-
-    val (remainingSpatial, remainingPhysio, remainingBuffer, fired) =
+    val (remainingSpatial, remainingPhysio, fired) =
       fireWhenReady(
         spatialAccs = state.spatialAccs,
-        physioAccs  = physioAccsAfter,
-        joinBuffer  = state.joinBuffer,
+        physioAccs  = state.physioAccs.updated(key, accAfter),
         spatialWm   = state.spatialWatermarks,
         physioWm    = physioWmAfter,
         athleteId   = athleteId,
@@ -150,7 +122,6 @@ object EventTimeWindow:
       state.copy(
         spatialAccs      = remainingSpatial,
         physioAccs       = remainingPhysio,
-        joinBuffer       = remainingBuffer,
         physioWatermarks = physioWmAfter
       ),
       Chunk.fromIterable(fired)
@@ -160,11 +131,8 @@ object EventTimeWindow:
   // Idleness handling
   // ============================================================
 
-  /** Idle-athlete advancement: push a silent athlete's watermarks
-    * forward so its pending windows can fire (or be dropped).
-    *
-    * Called from a `ZStream.tick` merged into the pipeline, once per
-    * `idlenessMs` of wall clock.
+  /** Advance the watermarks of silent streams so that pending windows can
+    * fire or be discarded. Called on each tick merged into the pipeline.
     */
   def tickIdle(
     state: WindowState,
@@ -197,11 +165,10 @@ object EventTimeWindow:
           nowWallClockMs
         )
 
-      val (remainingSpatial, remainingPhysio, remainingBuffer, ready) =
+      val (remainingSpatial, remainingPhysio, ready) =
         fireWhenReady(
           spatialAccs = current.spatialAccs,
           physioAccs  = current.physioAccs,
-          joinBuffer  = current.joinBuffer,
           spatialWm   = spatialWmAfter,
           physioWm    = physioWmAfter,
           athleteId   = athleteId,
@@ -211,43 +178,29 @@ object EventTimeWindow:
       current = current.copy(
         spatialAccs       = remainingSpatial,
         physioAccs        = remainingPhysio,
-        joinBuffer        = remainingBuffer,
         spatialWatermarks = spatialWmAfter,
         physioWatermarks  = physioWmAfter
       )
       fired ++= ready
     }
 
-    (current, Chunk.fromIterable(fired.toSeq))
+    (current, Chunk.fromIterable(fired))
 
   // ============================================================
   // Internals
   // ============================================================
 
-  /** The window end for an event at `eventTs`, aligned to epoch.
-    * Half-open interval `[start, end)`, same as Flink's
-    * `TumblingEventTimeWindows` with no offset.
-    */
+  /** The exclusive end of the epoch-aligned window containing `eventTs`. */
   private def windowEndFor(eventTs: Long, config: WindowConfig): Long =
     val size = config.sizeMs
     ((eventTs / size) + 1) * size
 
-  /** Attempt to fire every window for `athleteId` whose join watermark
-    * has crossed.
-    *
-    * A window fires when:
-    *   - the spatial accumulator has data (`lastEvent.isDefined`),
-    *   - the physio accumulator has data,
-    *   - `min(spatialWm, physioWm) >= windowEnd`.
-    *
-    * The join buffer coordinates the two sides: if one side is ready
-    * but the other isn't, the ready side is buffered. When both are
-    * ready and the join watermark has crossed, the window fires.
+  /** Fire or discard every window of `athleteId` that both streams have
+    * passed, oldest first.
     */
   private def fireWhenReady(
     spatialAccs: Map[(String, Long), SpatialAccumulator],
     physioAccs: Map[(String, Long), PhysioAccumulator],
-    joinBuffer: Map[(String, Long), JoinBufferEntry],
     spatialWm: WatermarkState,
     physioWm: WatermarkState,
     athleteId: String,
@@ -255,12 +208,10 @@ object EventTimeWindow:
   ): (
     Map[(String, Long), SpatialAccumulator],
     Map[(String, Long), PhysioAccumulator],
-    Map[(String, Long), JoinBufferEntry],
     Vector[EnrichedAthleteEvent]
   ) =
     var remainingSpatial = spatialAccs
     var remainingPhysio  = physioAccs
-    var remainingBuffer  = joinBuffer
     val fired = Vector.newBuilder[EnrichedAthleteEvent]
 
     val joinWm: Option[Long] =
@@ -270,7 +221,6 @@ object EventTimeWindow:
       yield math.min(sWm, pWm)
 
     joinWm.foreach { jwm =>
-      // Windows of this athlete that both streams have passed, oldest first
       val ripe = (spatialAccs.keysIterator ++ physioAccs.keysIterator)
         .filter(key => key._1 == athleteId && key._2 <= jwm)
         .toSet
@@ -293,8 +243,7 @@ object EventTimeWindow:
 
         remainingSpatial = remainingSpatial - key
         remainingPhysio  = remainingPhysio - key
-        remainingBuffer  = remainingBuffer - key
       }
     }
 
-    (remainingSpatial, remainingPhysio, remainingBuffer, fired.result())
+    (remainingSpatial, remainingPhysio, fired.result())
