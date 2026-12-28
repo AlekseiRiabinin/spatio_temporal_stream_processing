@@ -62,3 +62,17 @@ object WindowStateCodec:
     */
   def sizeOf(state: WindowState): Task[Long] =
     ZIO.attempt(codec.encode(state).length.toLong)
+
+
+  def roundTrip(state: WindowState): Task[WindowState] =
+    for
+      bytes    <- encode(state)
+      restored <- decode(bytes)
+      _        <- ZIO.when(restored != state)(
+                    ZIO.fail(
+                      new IllegalStateException(
+                        "WindowState round-trip produced a different state"
+                      )
+                    )
+                  )
+    yield restored

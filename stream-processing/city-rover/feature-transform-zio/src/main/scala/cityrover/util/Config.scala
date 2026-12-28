@@ -79,33 +79,6 @@ final case class WindowConfig(
   def idleness: Duration        = idlenessMs.millis
 }
 
-/** Per-athlete session offsets from `T0` (the first spatial event's ts).
-  *
-  * ...
-  * The Wrist PPG dataset has 19 sessions across 8 athletes
-  * (s1, s2, s3, s4, s5, s6, s8, s9 — no s7). The keys are the exact
-  * `record_id` values from `SELECT DISTINCT record_id FROM
-  * public.athlete_telemetry`:
-  *
-  * {{{
-  * cityrover.alignment {
-  *   sessionOffsets {
-  *     "s1_high_resistance_bike" = 0
-  *     "s1_low_resistance_bike"  = 600000
-  *     "s1_walk"                 = 1200000
-  *     ...
-  *     "s9_walk"                 = 10800000
-  *   }
-  * }
-  * }}}
-  *
-  * If an `athleteId` is not in the map, `PhysioAligner` defaults its
-  * offset to `0L` (the session is assumed to start at `T0`).
-  */
-final case class AlignmentConfig(
-  sessionOffsets: Map[String, Long]
-)
-
 /** Checkpoint configuration — MinIO/S3 settings for the per-athlete
   * snapshot store.
   *
@@ -197,7 +170,6 @@ final case class AppAppConfig(
 final case class AppConfig(
   kafka: KafkaConfig,
   window: WindowConfig,
-  alignment: AlignmentConfig,
   checkpoint: CheckpointConfig, 
   metrics: MetricsConfig,
   app: AppAppConfig
@@ -231,12 +203,24 @@ object ConfigLoader {
   // Convenience accessors
   // ---------------------------------------------------------------------------
 
-  val kafka: URIO[AppConfig, KafkaConfig]            = ZIO.service[AppConfig].map(_.kafka)
-  val producer: URIO[AppConfig, KafkaProducerConfig] = ZIO.service[AppConfig].map(_.kafka.producer)
-  val consumer: URIO[AppConfig, KafkaConsumerConfig] = ZIO.service[AppConfig].map(_.kafka.consumer)
-  val window: URIO[AppConfig, WindowConfig]          = ZIO.service[AppConfig].map(_.window)
-  val alignment: URIO[AppConfig, AlignmentConfig]    = ZIO.service[AppConfig].map(_.alignment)
-  val checkpoint: URIO[AppConfig, CheckpointConfig]  = ZIO.service[AppConfig].map(_.checkpoint)
-  val metrics: URIO[AppConfig, MetricsConfig]        = ZIO.service[AppConfig].map(_.metrics)
-  val app: URIO[AppConfig, AppAppConfig]             = ZIO.service[AppConfig].map(_.app)
+  val kafka: URIO[AppConfig, KafkaConfig] =
+    ZIO.service[AppConfig].map(_.kafka)
+
+  val producer: URIO[AppConfig, KafkaProducerConfig] =
+    ZIO.service[AppConfig].map(_.kafka.producer)
+
+  val consumer: URIO[AppConfig, KafkaConsumerConfig] =
+    ZIO.service[AppConfig].map(_.kafka.consumer)
+
+  val window: URIO[AppConfig, WindowConfig] =
+    ZIO.service[AppConfig].map(_.window)
+
+  val checkpoint: URIO[AppConfig, CheckpointConfig] =
+    ZIO.service[AppConfig].map(_.checkpoint)
+
+  val metrics: URIO[AppConfig, MetricsConfig] =
+    ZIO.service[AppConfig].map(_.metrics)
+
+  val app: URIO[AppConfig, AppAppConfig] =
+    ZIO.service[AppConfig].map(_.app)
 }

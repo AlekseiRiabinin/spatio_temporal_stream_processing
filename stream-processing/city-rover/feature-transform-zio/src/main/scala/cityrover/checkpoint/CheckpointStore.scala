@@ -228,10 +228,31 @@ final class CheckpointStore(
   ): ZIO[S3, Throwable, Option[LoadedCheckpoint]] =
     for
       manifests <- listManifests(basePrefix)
-      latest    <- manifests.sortBy(-_.createdAtMs).headOption match
-                     case None    => ZIO.none
-                     case Some(m) => loadState(m.stateKey).map(b => Some(LoadedCheckpoint(m, b)))
-    yield latest
+
+      latest = manifests.sortBy(-_.createdAtMs).headOption
+
+      result <- latest match
+        case None =>
+          ZIO.none
+
+        case Some(manifest) =>
+          loadState(manifest.stateKey).flatMap { bytes =>
+            if bytes.length.toLong != manifest.stateSizeBytes then
+              ZIO.fail(
+                new IllegalStateException(
+                  s"""Checkpoint state size mismatch:
+                    |key=${manifest.stateKey}
+                    |expected=${manifest.stateSizeBytes}
+                    |actual=${bytes.length}
+                    |""".stripMargin
+                )
+              )
+            else
+              ZIO.some(
+                LoadedCheckpoint(manifest, bytes)
+              )
+          }
+    yield result
 
   /** List the manifests under `basePrefix`.
     *
