@@ -193,7 +193,11 @@ object EventTimeWindow:
   /** The exclusive end of the epoch-aligned window containing `eventTs`. */
   private def windowEndFor(eventTs: Long, config: WindowConfig): Long =
     val size = config.sizeMs
-    ((eventTs / size) + 1) * size
+
+    Math.multiplyExact(
+      Math.floorDiv(eventTs, size) + 1L,
+      size
+    )
 
   /** Fire or discard every window of `athleteId` that both streams have
     * passed, oldest first.
@@ -231,15 +235,16 @@ object EventTimeWindow:
         val windowEnd = key._2
 
         (spatialAccs.get(key), physioAccs.get(key)) match
-          case (Some(sAcc), Some(pAcc)) =>
-            sAcc.lastEvent.foreach { lastEvent =>
-              fired += EnrichedAthleteEvent(
-                envelope = envelopeFor(lastEvent, windowEnd),
-                spatial  = WindowAggregator.resultSpatial(sAcc, windowEnd),
-                physio   = WindowAggregator.resultPhysio(pAcc, windowEnd)
-              )
-            }
-          case _ => () // half window: discard without aggregating
+        case (Some(sAcc), Some(pAcc)) =>
+          sAcc.lastEvent.foreach { lastEvent =>
+            fired += EnrichedAthleteEvent(
+              envelope = envelopeFor(lastEvent, windowEnd),
+              spatial  = WindowAggregator.resultSpatial(sAcc, windowEnd),
+              physio   = WindowAggregator.resultPhysio(pAcc, windowEnd)
+            )
+          }
+        case _ =>
+          () // Half-window: discard without aggregating
 
         remainingSpatial = remainingSpatial - key
         remainingPhysio  = remainingPhysio - key

@@ -140,6 +140,19 @@ object Consumer:
                   speed     = proto.speed.getOrElse(0.0),
                   heading   = proto.heading.getOrElse(0.0)
                 )
+
+                // Temporary timestamp diagnostic
+                if (record.offset.offset % 500 == 0) {
+                  java.lang.System.err.println(
+                    s"[TS-DIAG][spatial] " +
+                    s"athlete=${event.athleteId} " +
+                    s"eventTs=${event.ts} " +
+                    s"kafkaCreateTime=$t1Ms " +
+                    s"eventToKafkaDeltaMs=${t1Ms - event.ts} " +
+                    s"offset=${record.offset.offset}"
+                  )
+                }
+
                 SpatialInput(
                   StampedSpatialEvent(event, t1Ms, tSrcMs),
                   record.offset
