@@ -113,7 +113,8 @@ object Consumer:
     * (`t1Ms`, `tSrcMs`).
     */
   def streamBoth(
-    config: AppConfig
+    config: AppConfig,
+    alignmentT0Ms: Long
   ): ZStream[Consumer, Throwable, InputEvent] =
     ZStream.serviceWithStream[Consumer] { consumer =>
       consumer
@@ -140,19 +141,6 @@ object Consumer:
                   speed     = proto.speed.getOrElse(0.0),
                   heading   = proto.heading.getOrElse(0.0)
                 )
-
-                // Temporary timestamp diagnostic
-                if (record.offset.offset % 500 == 0) {
-                  java.lang.System.err.println(
-                    s"[TS-DIAG][spatial] " +
-                    s"athlete=${event.athleteId} " +
-                    s"eventTs=${event.ts} " +
-                    s"kafkaCreateTime=$t1Ms " +
-                    s"eventToKafkaDeltaMs=${t1Ms - event.ts} " +
-                    s"offset=${record.offset.offset}"
-                  )
-                }
-
                 SpatialInput(
                   StampedSpatialEvent(event, t1Ms, tSrcMs),
                   record.offset
@@ -175,6 +163,22 @@ object Consumer:
                   gyroY           = proto.gyroY.getOrElse(0.0),
                   gyroZ           = proto.gyroZ.getOrElse(0.0)
                 )
+
+                // Temporary timestamp diagnostic
+                if (record.offset.offset % 500 == 0) {
+                  val alignedTs = alignmentT0Ms + event.ts
+
+                  java.lang.System.err.println(
+                    s"[TS-DIAG][physio] " +
+                    s"athlete=${event.athleteId} " +
+                    s"rawEventTs=${event.ts} " +
+                    s"alignedEventTs=$alignedTs " +
+                    s"kafkaCreateTime=$t1Ms " +
+                    s"alignedToKafkaDeltaMs=${t1Ms - alignedTs} " +
+                    s"offset=${record.offset.offset}"
+                  )
+                }
+
                 PhysioInput(
                   StampedPhysioEvent(event, t1Ms, tSrcMs),
                   record.offset

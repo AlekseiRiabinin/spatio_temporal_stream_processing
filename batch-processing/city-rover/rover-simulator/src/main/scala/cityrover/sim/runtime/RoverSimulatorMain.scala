@@ -70,11 +70,9 @@ object RoverSimulatorMain extends App {
 
     if (route.isEmpty) {
       println(
-        s"[Simulator] Warning: empty route for rover-$i, retrying"
+        s"[Simulator] Warning: empty route for rover-$i, skipping"
       )
-    }
-    else {
-
+    } else {
       val rover = new RoverController(
         roverId = s"rover-$i",
         route = route,
@@ -83,14 +81,6 @@ object RoverSimulatorMain extends App {
 
       rovers += rover
     }
-
-    val rover = new RoverController(
-      roverId = s"rover-$i",
-      route = route,
-      graphService = graphService
-    )
-
-    rovers += rover
   }
 
   println(s"[Simulator] Starting simulation for $durationMinutes minutes...")

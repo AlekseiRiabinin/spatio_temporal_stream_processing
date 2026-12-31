@@ -147,9 +147,11 @@ object Main extends ZIOAppDefault:
   private def mergedInput(
     config: AppConfig,
     spatialAligner: SpatialAligner,
-    physioAligner: PhysioAligner
+    physioAligner: PhysioAligner,
+    alignmentT0Ms: Long
   ): ZStream[Consumer, Throwable, InputEvent] =
-    KafkaConsumer.streamBoth(config).map {
+
+    KafkaConsumer.streamBoth(config, alignmentT0Ms).map {
       case KafkaSpatialInput(stamped, offset) =>
         SpatialInput(
           event  = spatialAligner.align(stamped.event),
@@ -206,6 +208,7 @@ object Main extends ZIOAppDefault:
   // ============================================================
   // Per-athlete pipeline
   // ============================================================
+
   private def athletePipeline(
     athleteId: String,
     config: AppConfig,
@@ -227,33 +230,101 @@ object Main extends ZIOAppDefault:
 
       _ <- logRestore(athleteId, restored, initialOffsets)
 
-      lastSnapshotAt <- Ref.make(0L)
+      now <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
+      lastSnapshotAt <- Ref.make(now)
+
       eventCount     <- Ref.make(0L)
       lastStateLogAt <- Ref.make(0L)
 
+      acceptedCount <- Ref.make(0L)
+      rejectedCount <- Ref.make(0L)
+
       _ <- substream
+        .tap { input =>
+          val (eventType, offset) = input match
+            case SpatialInput(_, _, _, o) => ("spatial", o)
+            case PhysioInput(_, _, _, o)  => ("physio", o)
+
+          ZIO.when(offset.offset % 5000 == 0) {
+            ZIO.logInfo(
+              s"[FLOW-DIAG][athlete-input] " +
+                s"athlete=$athleteId " +
+                s"type=$eventType " +
+                s"partition=${offset.partition} " +
+                s"offset=${offset.offset}"
+            )
+          }
+        }
+
         // Skip records already represented in the restored checkpoint.
-        .filter(input => shouldProcess(input, initialOffsets))
-        .mapAccum(initialState)((state, input) =>
+        .filterZIO { input =>
+          val accepted = shouldProcess(input, initialOffsets)
+
+          val (eventType, offset) = input match
+            case SpatialInput(_, _, _, o) => ("spatial", o)
+            case PhysioInput(_, _, _, o)  => ("physio", o)
+
+          if accepted then
+            acceptedCount.update(_ + 1L) *>
+              ZIO.when(offset.offset % 5000 == 0) {
+                ZIO.logInfo(
+                  s"[FLOW-DIAG][accepted] " +
+                    s"athlete=$athleteId " +
+                    s"type=$eventType " +
+                    s"partition=${offset.partition} " +
+                    s"offset=${offset.offset}"
+                )
+              }.as(true)
+          else
+            rejectedCount.update(_ + 1L) *>
+              ZIO.when(offset.offset % 5000 == 0) {
+                ZIO.logWarning(
+                  s"[FLOW-DIAG][filtered] " +
+                    s"athlete=$athleteId " +
+                    s"type=$eventType " +
+                    s"partition=${offset.partition} " +
+                    s"offset=${offset.offset} " +
+                    s"savedOffsets=$initialOffsets"
+                )
+              }.as(false)
+        }
+
+        .mapAccum(initialState) { (state, input) =>
           stepAthlete(state, input, config)
-        )
+        }
+
         .mapChunksZIO { chunk =>
-          processChunk(
-            athleteId,
-            chunk,
-            config,
-            metrics,
-            coordinator,
-            lastSnapshotAt,
-            eventCount
-          ).timed.flatMap { case (chunkTime, result) =>
-            logState(
+          for
+            accepted <- acceptedCount.get
+            rejected <- rejectedCount.get
+
+            _ <- ZIO.when(chunk.nonEmpty) {
+              ZIO.logInfo(
+                s"[FLOW-DIAG][chunk] " +
+                  s"athlete=$athleteId " +
+                  s"chunkSize=${chunk.size} " +
+                  s"accepted=$accepted " +
+                  s"rejected=$rejected"
+              )
+            }
+
+            result <- processChunk(
               athleteId,
               chunk,
-              chunkTime,
-              lastStateLogAt
-            ).as(result)
-          }
+              config,
+              metrics,
+              coordinator,
+              lastSnapshotAt,
+              eventCount
+            ).timed.flatMap { case (chunkTime, result) =>
+              logState(
+                athleteId,
+                chunk,
+                chunkTime,
+                lastStateLogAt
+              ).as(result)
+            }
+          yield result
         }
         .runDrain
 
@@ -563,12 +634,17 @@ object Main extends ZIOAppDefault:
     chunkSize: Int
   ): ZIO[S3, Throwable, Unit] =
     for
-      _    <- eventCount.update(_ + chunkSize)
+      _ <- eventCount.update(_ + chunkSize)
+
       now  <- Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
       last <- lastSnapshotAt.get
 
+      elapsedMs = math.max(1L, now - last)
+
       intervalMs <-
-        coordinator.nextInterval(athleteId, 0L, 0.0).map(_.toMillis)
+        coordinator
+          .nextInterval(athleteId, 0L, 0.0)
+          .map(_.toMillis)
 
       _ <- ZIO.when((now - last) >= intervalMs) {
         for
@@ -577,21 +653,32 @@ object Main extends ZIOAppDefault:
           sized <- WindowStateCodec.sizeOf(state).timed
           size   = sized._2
 
-          rate =
-            count.toDouble / math.max(1L, now - last) * 1000.0
+          rate = count.toDouble / elapsedMs * 1000.0
 
           realIntervalMs <-
-            coordinator.nextInterval(athleteId, size, rate).map(_.toMillis)
+            coordinator
+              .nextInterval(athleteId, size, rate)
+              .map(_.toMillis)
 
           _ <- ZIO.when((now - last) >= realIntervalMs) {
             for
+              // Inspect the actual in-memory state before serialization.
+              _ <- ZIO.logInfo(
+                s"[STATE-DIAG] athlete=$athleteId " +
+                  s"eventsSinceSnapshot=$count " +
+                  s"chunkSize=$chunkSize " +
+                  s"elapsedMs=$elapsedMs " +
+                  s"spatialAccs=${state.spatialAccs.size} " +
+                  s"physioAccs=${state.physioAccs.size} " +
+                  s"spatialWatermarks=${state.spatialWatermarks} " +
+                  s"physioWatermarks=${state.physioWatermarks}"
+              )
+
               offsets <- coordinator.currentOffsets(athleteId)
 
-              saved <- coordinator.snapshot(
-                athleteId,
-                state,
-                offsets
-              ).timed
+              saved <- coordinator
+                .snapshot(athleteId, state, offsets)
+                .timed
 
               _ <- lastSnapshotAt.set(now)
               _ <- eventCount.set(0L)
@@ -599,7 +686,9 @@ object Main extends ZIOAppDefault:
               _ <- ZIO.logInfo(
                 s"Athlete $athleteId: snapshot taken " +
                   s"(state=$size bytes, rate=$rate ev/s, " +
-                  s"sizeOfMs=${sized._1.toMillis}, saveMs=${saved._1.toMillis})"
+                  s"events=$count, elapsedMs=$elapsedMs, " +
+                  s"sizeOfMs=${sized._1.toMillis}, " +
+                  s"saveMs=${saved._1.toMillis})"
               )
             yield ()
           }
@@ -616,13 +705,33 @@ object Main extends ZIOAppDefault:
     metrics: Metrics,
     coordinator: CheckpointCoordinator,
     spatialAligner: SpatialAligner,
-    physioAligner: PhysioAligner
+    physioAligner: PhysioAligner,
+    alignmentT0Ms: Long
   ): ZStream[Consumer & Producer & S3, Throwable, Nothing] =
     mergedInput(
       config,
       spatialAligner,
-      physioAligner
+      physioAligner,
+      alignmentT0Ms
     )
+      .tap { input =>
+        val (eventType, athleteId, offset) = input match
+          case SpatialInput(event, _, _, o) =>
+            ("spatial", event.athleteId, o)
+
+          case PhysioInput(event, _, _, o) =>
+            ("physio", event.athleteId, o)
+
+        ZIO.when(offset.offset % 5000 == 0) {
+          ZIO.logInfo(
+            s"[FLOW-DIAG][merged] " +
+              s"type=$eventType " +
+              s"athlete=$athleteId " +
+              s"partition=${offset.partition} " +
+              s"offset=${offset.offset}"
+          )
+        }
+      }
       .groupByKey(athleteIdOf) {
         case (athleteId, substream) =>
           ZStream.fromZIO(
@@ -744,7 +853,8 @@ object Main extends ZIOAppDefault:
           metrics,
           coordinator,
           spatialAligner,
-          physioAligner
+          physioAligner,
+          t0
         )
 
       _ <- pipelineStream.runDrain.provideSomeLayer(
